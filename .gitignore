@@ -1,0 +1,59 @@
+# OS
+.DS_Store
+Thumbs.db
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# Go
+apps/server/bin/
+apps/server/tmp/
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+vendor/
+
+# Rust
+apps/client/target/
+**/*.rs.bk
+*.pdb
+
+# Build output
+dist/
+build/
+out/
+
+# Docker
+*.env
+!.env.example
+
+# Database
+*.db
+*.sqlite
+*.sqlite3
+
+# Logs
+*.log
+
+# Test coverage
+coverage/
+*.cover
+*.prof
+
+# Claude Code
+.claude/
+
+# Documentation & specs (managed outside git)
+docs/
+openspec/
+
+# Node (scripts/tools)
+node_modules/
