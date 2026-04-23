@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 
 	"github.com/obsync/server/store"
 	"github.com/obsync/server/util"
@@ -19,13 +20,19 @@ import (
 type FileHandler struct {
 	store   *store.MetadataStore
 	dataDir string
+	disk    *store.DiskMonitor
 }
 
-func NewFileHandler(s *store.MetadataStore, dataDir string) *FileHandler {
-	return &FileHandler{store: s, dataDir: dataDir}
+func NewFileHandler(s *store.MetadataStore, dataDir string, disk *store.DiskMonitor) *FileHandler {
+	return &FileHandler{store: s, dataDir: dataDir, disk: disk}
 }
 
 func (h *FileHandler) Upload(w http.ResponseWriter, r *http.Request) {
+	if h.disk != nil && h.disk.IsLow() {
+		http.Error(w, "insufficient storage", http.StatusInsufficientStorage)
+		return
+	}
+
 	vaultID := r.PathValue("vault_id")
 	relPath := r.PathValue("path")
 
@@ -206,4 +213,39 @@ func (h *FileHandler) ListMetadata(w http.ResponseWriter, r *http.Request) {
 
 func (h *FileHandler) vaultDir(vaultID string) string {
 	return filepath.Join(h.dataDir, "files", vaultID)
+}
+
+func (h *FileHandler) Delete(w http.ResponseWriter, r *http.Request) {
+	vaultID := r.PathValue("vault_id")
+	relPath := r.PathValue("path")
+
+	cleanPath, err := util.SanitizePath(relPath, h.vaultDir(vaultID))
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+
+	expectedRevStr := r.Header.Get("X-Expected-Rev-Counter")
+	expectedRev, _ := strconv.Atoi(expectedRevStr)
+
+	meta, err := h.store.SoftDelete(vaultID, cleanPath, expectedRev)
+	if err != nil {
+		if strings.Contains(err.Error(), "OCC conflict") {
+			w.Header().Set("X-Current-Rev-Counter", strconv.Itoa(meta.RevCounter))
+			http.Error(w, err.Error(), http.StatusConflict)
+			return
+		}
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	if meta == nil {
+		http.Error(w, "file not found", http.StatusNotFound)
+		return
+	}
+
+	// Delete physical file
+	filePath := filepath.Join(h.vaultDir(vaultID), cleanPath)
+	os.Remove(filePath)
+
+	w.WriteHeader(http.StatusNoContent)
 }

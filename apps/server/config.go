@@ -23,8 +23,9 @@ type ServerConfig struct {
 }
 
 type StorageConfig struct {
-	DataDir string `toml:"data_dir"`
-	DBPath  string `toml:"db_path"`
+	DataDir    string `toml:"data_dir"`
+	DBPath     string `toml:"db_path"`
+	MinFreeMB  int    `toml:"min_free_mb"`
 }
 
 type CompatibilityConfig struct {

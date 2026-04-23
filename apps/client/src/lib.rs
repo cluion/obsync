@@ -1,8 +1,11 @@
 pub mod auth;
+pub mod catchup;
 pub mod config;
 pub mod conflict;
 pub mod daemon;
 pub mod db;
+pub mod doctor;
+pub mod retry;
 pub mod scanner;
 pub mod sync;
 pub mod version;

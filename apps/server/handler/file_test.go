@@ -29,7 +29,7 @@ func setupFileHandler(t *testing.T) (*FileHandler, string) {
 	dataDir := filepath.Join(dir, "data")
 	os.MkdirAll(dataDir, 0755)
 
-	return NewFileHandler(s, dataDir), dataDir
+	return NewFileHandler(s, dataDir, nil), dataDir
 }
 
 func fileHash(content []byte) string {

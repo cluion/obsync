@@ -7,8 +7,10 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/obsync/server/broadcaster"
 	"github.com/obsync/server/handler"
@@ -20,6 +22,26 @@ import (
 var serverVersion = "0.1.0-dev"
 
 func main() {
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "backup":
+			cmdBackup()
+			return
+		case "restore":
+			cmdRestore()
+			return
+		case "migrate":
+			cmdMigrate()
+			return
+		case "export":
+			cmdExport()
+			return
+		case "import":
+			cmdImport()
+			return
+		}
+	}
+
 	cfg, err := LoadConfig("config.toml")
 	if err != nil {
 		slog.Error("failed to load config", "error", err)
@@ -55,12 +77,21 @@ func main() {
 		os.Exit(1)
 	}
 
+	if err := store.RunMigrations(metaStore.DB()); err != nil {
+		slog.Error("failed to run migrations", "error", err)
+		os.Exit(1)
+	}
+
 	broadcastManager := broadcaster.NewManager(eventLogStore)
 
 	if err := firstTimeSetup(authStore); err != nil {
 		slog.Error("failed to create admin account", "error", err)
 		os.Exit(1)
 	}
+
+	diskMonitor := store.NewDiskMonitor(cfg.Storage.DataDir, cfg.Storage.MinFreeMB)
+	diskMonitor.Start()
+	defer diskMonitor.Stop()
 
 	if cfg.Auth.JWTSecret == "" {
 		secret, err := loadOrGenerateJWTSecret(cfg.Storage.DataDir)
@@ -90,18 +121,37 @@ func main() {
 	mux.HandleFunc("GET /api/devices", deviceHandler.List)
 	mux.HandleFunc("DELETE /api/devices/{id}", deviceHandler.Revoke)
 
-	fileHandler := handler.NewFileHandler(metaStore, cfg.Storage.DataDir)
+	fileHandler := handler.NewFileHandler(metaStore, cfg.Storage.DataDir, diskMonitor)
 	mux.HandleFunc("PUT /api/vault/{vault_id}/files/{path...}", fileHandler.Upload)
 	mux.HandleFunc("GET /api/vault/{vault_id}/files/{path...}", fileHandler.Download)
+	mux.HandleFunc("DELETE /api/vault/{vault_id}/files/{path...}", fileHandler.Delete)
 	mux.HandleFunc("GET /api/vault/{vault_id}/metadata", fileHandler.ListMetadata)
+
+	// Rename endpoint
+	renameHandler := handler.NewRenameHandlerWithBroadcast(metaStore, eventLogStore, broadcastManager, cfg.Storage.DataDir)
+	mux.HandleFunc("POST /api/vault/{vault_id}/rename", renameHandler.Rename)
 
 	wsHandler := handler.NewWSHandler(broadcastManager, cfg.Auth.JWTSecret, authStore)
 	mux.Handle("/ws/vault/{vault_id}", wsHandler)
+
+	// Disk status (admin)
+	diskHandler := handler.NewDiskHandler(diskMonitor)
+	mux.HandleFunc("GET /api/status/disk", diskHandler.Status)
+
+	// Export/Import
+	exportHandler := handler.NewExportHandler(metaStore)
+	mux.HandleFunc("GET /api/export/metadata", exportHandler.ExportMetadata)
+	mux.HandleFunc("POST /api/import/metadata", exportHandler.ImportMetadata)
+
+	// Health endpoint (public, no auth)
+	healthHandler := handler.NewHealthHandler(metaStore.DB(), cfg.Storage.DataDir)
+	mux.HandleFunc("GET /api/health", healthHandler.ServeHTTP)
 
 	protected := middleware.JWTMiddleware(cfg.Auth.JWTSecret, []string{
 		"/api/version",
 		"/api/auth/login",
 		"/api/auth/refresh",
+		"/api/health",
 	})
 
 	srv := &http.Server{
@@ -173,4 +223,217 @@ func loadOrGenerateJWTSecret(dataDir string) (string, error) {
 	}
 
 	return encoded, nil
+}
+
+func cmdBackup() {
+	cfg, err := LoadConfig("config.toml")
+	if err != nil {
+		slog.Error("failed to load config", "error", err)
+		os.Exit(1)
+	}
+
+	output := flagSet("backup", "output")
+	if output == "" {
+		timestamp := fmt.Sprintf("%s", time.Now().Format("2006-01-02"))
+		output = filepath.Join(cfg.Storage.DataDir, fmt.Sprintf("obsync-backup-%s.tar.gz", timestamp))
+	}
+
+	metaStore, err := store.NewMetadataStore(cfg.Storage.DBPath)
+	if err != nil {
+		slog.Error("failed to open database", "error", err)
+		os.Exit(1)
+	}
+	defer metaStore.Close()
+
+	slog.Info("creating backup", "output", output)
+
+	dbDump, err := dumpDatabase(metaStore.DB())
+	if err != nil {
+		slog.Error("failed to dump database", "error", err)
+		os.Exit(1)
+	}
+
+	filesDir := filepath.Join(cfg.Storage.DataDir, "files")
+	manifest := map[string]interface{}{
+		"version":   serverVersion,
+		"timestamp": time.Now().Unix(),
+		"db_driver": "sqlite",
+	}
+
+	if err := createBackupArchive(output, dbDump, filesDir, manifest); err != nil {
+		slog.Error("backup failed", "error", err)
+		os.Exit(1)
+	}
+
+	fmt.Printf("Backup created: %s\n", output)
+}
+
+func cmdRestore() {
+	input := flagSet("restore", "input")
+	force := len(os.Args) > 2 && os.Args[2] == "--force"
+
+	if input == "" {
+		slog.Error("usage: obsync-server restore --input <backup.tar.gz>")
+		os.Exit(1)
+	}
+
+	cfg, err := LoadConfig("config.toml")
+	if err != nil {
+		slog.Error("failed to load config", "error", err)
+		os.Exit(1)
+	}
+
+	if !force {
+		fmt.Print("This will replace all data. Use --force to confirm: ")
+		var confirm string
+		fmt.Scanln(&confirm)
+		if confirm != "--force" && confirm != "yes" {
+			fmt.Println("Aborted")
+			return
+		}
+	}
+
+	slog.Info("restoring from backup", "input", input)
+
+	if err := restoreBackup(input, cfg.Storage.DataDir, cfg.Storage.DBPath); err != nil {
+		slog.Error("restore failed", "error", err)
+		os.Exit(1)
+	}
+
+	fmt.Println("Restore complete")
+}
+
+func cmdMigrate() {
+	cfg, err := LoadConfig("config.toml")
+	if err != nil {
+		slog.Error("failed to load config", "error", err)
+		os.Exit(1)
+	}
+
+	if len(os.Args) > 2 {
+		switch os.Args[2] {
+		case "up":
+			dryRun := len(os.Args) > 3 && os.Args[3] == "--dry-run"
+			metaStore, err := store.NewMetadataStore(cfg.Storage.DBPath)
+			if err != nil {
+				slog.Error("failed to open database", "error", err)
+				os.Exit(1)
+			}
+			defer metaStore.Close()
+
+			if dryRun {
+				version, _ := store.GetSchemaVersion(metaStore.DB())
+				fmt.Printf("Current schema version: %d\n", version)
+				fmt.Printf("Target schema version: %d\n", store.CurrentSchemaVersion())
+				fmt.Println("Dry run - no changes made")
+				return
+			}
+
+			if err := store.RunMigrations(metaStore.DB()); err != nil {
+				slog.Error("migration failed", "error", err)
+				os.Exit(1)
+			}
+			fmt.Println("Migrations complete")
+
+		case "status":
+			metaStore, err := store.NewMetadataStore(cfg.Storage.DBPath)
+			if err != nil {
+				slog.Error("failed to open database", "error", err)
+				os.Exit(1)
+			}
+			defer metaStore.Close()
+
+			version, err := store.GetSchemaVersion(metaStore.DB())
+			if err != nil {
+				slog.Error("failed to get version", "error", err)
+				os.Exit(1)
+			}
+			fmt.Printf("Schema version: %d (latest: %d)\n", version, store.CurrentSchemaVersion())
+			if version < store.CurrentSchemaVersion() {
+				fmt.Println("Pending migrations available. Run 'obsync-server migrate up'")
+			} else {
+				fmt.Println("Schema is up to date")
+			}
+
+		default:
+			fmt.Println("Usage: obsync-server migrate [up|status]")
+			fmt.Println("  up      - Run pending migrations")
+			fmt.Println("  status  - Show current schema version")
+		}
+	} else {
+		fmt.Println("Usage: obsync-server migrate [up|status]")
+	}
+}
+
+func cmdExport() {
+	output := flagSet("export", "output")
+	vaultID := flagSet("export", "vault-id")
+
+	cfg, err := LoadConfig("config.toml")
+	if err != nil {
+		slog.Error("failed to load config", "error", err)
+		os.Exit(1)
+	}
+
+	metaStore, err := store.NewMetadataStore(cfg.Storage.DBPath)
+	if err != nil {
+		slog.Error("failed to open database", "error", err)
+		os.Exit(1)
+	}
+	defer metaStore.Close()
+
+	if output == "" {
+		output = fmt.Sprintf("obsync-export-%s.tar.gz", time.Now().Format("20060102-150405"))
+	}
+
+	slog.Info("exporting vault", "vault_id", vaultID, "output", output)
+
+	if err := exportVault(metaStore, cfg.Storage.DataDir, vaultID, output); err != nil {
+		slog.Error("export failed", "error", err)
+		os.Exit(1)
+	}
+
+	fmt.Printf("Export complete: %s\n", output)
+}
+
+func cmdImport() {
+	input := flagSet("import", "input")
+	vaultID := flagSet("import", "vault-id")
+
+	if input == "" {
+		slog.Error("usage: obsync-server import --input <export.tar.gz> --vault-id <id>")
+		os.Exit(1)
+	}
+
+	cfg, err := LoadConfig("config.toml")
+	if err != nil {
+		slog.Error("failed to load config", "error", err)
+		os.Exit(1)
+	}
+
+	metaStore, err := store.NewMetadataStore(cfg.Storage.DBPath)
+	if err != nil {
+		slog.Error("failed to open database", "error", err)
+		os.Exit(1)
+	}
+	defer metaStore.Close()
+
+	slog.Info("importing vault", "vault_id", vaultID, "input", input)
+
+	if err := importVault(metaStore, cfg.Storage.DataDir, vaultID, input); err != nil {
+		slog.Error("import failed", "error", err)
+		os.Exit(1)
+	}
+
+	fmt.Println("Import complete")
+}
+
+func flagSet(command string, name string) string {
+	prefix := "--" + name + "="
+	for _, arg := range os.Args[2:] {
+		if strings.HasPrefix(arg, prefix) {
+			return strings.TrimPrefix(arg, prefix)
+		}
+	}
+	return ""
 }

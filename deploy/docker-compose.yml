@@ -1,0 +1,24 @@
+version: "3.8"
+
+services:
+  obsync:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    ports:
+      - "${OBSYNC_PORT:-8080}:8080"
+    volumes:
+      - obsync-data:/data
+    environment:
+      - OBSYNC_DATA_DIR=/data
+      - OBSYNC_LISTEN=0.0.0.0:8080
+      - OBSYNC_JWT_SECRET=${OBSYNC_JWT_SECRET:-}
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "wget", "--spider", "-q", "http://localhost:8080/api/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+volumes:
+  obsync-data:

@@ -1,8 +1,11 @@
 mod auth;
+mod catchup;
 mod config;
 mod conflict;
 mod daemon;
 mod db;
+mod doctor;
+mod retry;
 mod scanner;
 mod sync;
 mod version;
@@ -67,6 +70,19 @@ enum Commands {
     Install,
     /// Uninstall system service
     Uninstall,
+    /// Run diagnostic checks
+    Doctor {
+        /// Output results as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Rename a file in vault
+    Rename {
+        /// Old file path (relative to vault root)
+        old_path: String,
+        /// New file path (relative to vault root)
+        new_path: String,
+    },
 }
 
 #[tokio::main]
@@ -86,6 +102,8 @@ async fn main() -> Result<()> {
         Commands::Log { follow, level } => cmd_log(follow, level.as_deref()),
         Commands::Install => cmd_install(),
         Commands::Uninstall => cmd_uninstall(),
+        Commands::Doctor { json } => cmd_doctor(json).await,
+        Commands::Rename { old_path, new_path } => cmd_rename(&old_path, &new_path).await,
     }
 }
 
@@ -243,17 +261,34 @@ async fn cmd_daemon(foreground: bool) -> Result<()> {
 
     daemon::cleanup_tmp_dir()?;
 
-    let auth_state = auth::AuthState::load_from_keyring(
+    let mut auth_state = auth::AuthState::load_from_keyring(
         &cfg.server_url,
         &cfg.username,
         &cfg.device_id,
     )?
     .ok_or_else(|| anyhow::anyhow!("not logged in. Run 'obsync login' first"))?;
 
+    let http_client = reqwest::Client::new();
+    auth::ensure_valid_token(&http_client, &mut auth_state).await?;
+
     let vault = cfg.active_vault().unwrap();
     let vault_path = Path::new(&vault.vault_path);
 
     tracing::info!("vault: {}", vault.vault_path);
+
+    // Initial catchup sync before starting watchers
+    tracing::info!("running initial sync...");
+    match catchup::run_catchup(&db, vault_path, &auth_state, &vault.vault_id).await {
+        Ok(result) => {
+            tracing::info!(
+                "initial sync: {} downloaded, {} uploaded, {} deleted, {} errors",
+                result.downloaded, result.uploaded, result.deleted, result.errors
+            );
+        }
+        Err(e) => {
+            tracing::warn!("initial sync failed: {}", e);
+        }
+    }
 
     let (file_watcher, mut file_rx) = watcher::FileWatcher::new(
         vault_path.to_path_buf(),
@@ -290,65 +325,128 @@ async fn cmd_daemon(foreground: bool) -> Result<()> {
 
     tracing::info!("obsync daemon ready");
 
-    tokio::select! {
-        _ = signal::ctrl_c() => {
-            tracing::info!("received shutdown signal");
+    // Main event loop — process file and WS events concurrently
+    let http = reqwest::Client::new();
+
+    loop {
+        tokio::select! {
+            _ = signal::ctrl_c() => {
+                tracing::info!("received shutdown signal");
+                break;
+            }
+            event = ws_rx.recv() => {
+                match event {
+                    Some(event) => {
+                        let auth_read = auth.read().await;
+                        match event.event_type.as_str() {
+                            "upload" => {
+                                let meta = sync::ServerFileMeta {
+                                    path: event.path.clone(),
+                                    rev_counter: 0,
+                                    hash: String::new(),
+                                    size: 0,
+                                    mtime: 0,
+                                };
+                                match sync::download_file(&db, vault_path, &http, &auth_read, &vault_id, &meta).await {
+                                    Ok(()) => tracing::info!("ws: downloaded {}", event.path),
+                                    Err(e) => tracing::error!("ws: download error {}: {}", event.path, e),
+                                }
+                            }
+                            "delete" => {
+                                if let Some(entry) = db.get_file(&event.path).ok().flatten() {
+                                    if entry.pending_upload {
+                                        let full_path = vault_path.join(&event.path);
+                                        if let Ok(content) = std::fs::read(&full_path) {
+                                            let _ = conflict::write_conflict_backup(vault_path, &event.path, &device_id, &content);
+                                        }
+                                    } else {
+                                        let full_path = vault_path.join(&event.path);
+                                        let _ = std::fs::remove_file(&full_path);
+                                    }
+                                    let _ = db.mark_deleted(&event.path);
+                                }
+                                tracing::info!("ws: deleted {}", event.path);
+                            }
+                            "rename" => {
+                                if !event.old_path.is_empty() {
+                                    let old_full = vault_path.join(&event.old_path);
+                                    let new_full = vault_path.join(&event.path);
+                                    if let Some(parent) = new_full.parent() {
+                                        let _ = std::fs::create_dir_all(parent);
+                                    }
+                                    if old_full.exists() {
+                                        if let Err(e) = std::fs::rename(&old_full, &new_full) {
+                                            tracing::error!("ws: rename error: {}", e);
+                                        } else if let Some(entry) = db.get_file(&event.old_path).ok().flatten() {
+                                            let _ = db.upsert_file(&db::FileEntry {
+                                                path: event.path.clone(),
+                                                rev_counter: entry.rev_counter + 1,
+                                                hash: entry.hash,
+                                                size: entry.size,
+                                                mtime: entry.mtime,
+                                                local_mtime: entry.local_mtime,
+                                                pending_upload: false,
+                                                deleted: false,
+                                                updated_at: 0,
+                                            });
+                                            let _ = db.remove_file(&event.old_path);
+                                        }
+                                    }
+                                    tracing::info!("ws: renamed {} -> {}", event.old_path, event.path);
+                                }
+                            }
+                            _ => {}
+                        }
+                        let _ = db.set_last_seen_seq(&vault_id, event.seq);
+                    }
+                    None => {
+                        tracing::warn!("ws event channel closed");
+                        break;
+                    }
+                }
+            }
+            event = file_rx.recv() => {
+                match event {
+                    Some(event) => {
+                        let auth_read = auth.read().await;
+                        match event {
+                            watcher::FileEvent::Create(path) | watcher::FileEvent::Modify(path) => {
+                                match sync::upload_single(&db, vault_path, &auth_read, &vault_id, &path).await {
+                                    Ok(()) => tracing::info!("file: uploaded {}", path),
+                                    Err(e) => tracing::error!("file: upload error {}: {}", path, e),
+                                }
+                            }
+                            watcher::FileEvent::Remove(path) => {
+                                if let Some(entry) = db.get_file(&path).ok().flatten() {
+                                    match sync::delete_file_remote(&http, &auth_read, &vault_id, &path, entry.rev_counter).await {
+                                        Ok(()) => tracing::info!("file: deleted remote {}", path),
+                                        Err(e) => tracing::error!("file: delete error {}: {}", path, e),
+                                    }
+                                    let _ = db.mark_deleted(&path);
+                                }
+                            }
+                            watcher::FileEvent::Rename { from, to } => {
+                                if let Some(entry) = db.get_file(&from).ok().flatten() {
+                                    let _ = sync::delete_file_remote(&http, &auth_read, &vault_id, &from, entry.rev_counter).await;
+                                    let _ = db.mark_deleted(&from);
+                                }
+                                match sync::upload_single(&db, vault_path, &auth_read, &vault_id, &to).await {
+                                    Ok(()) => tracing::info!("file: renamed {} -> {}", from, to),
+                                    Err(e) => tracing::error!("file: rename upload error {}: {}", to, e),
+                                }
+                            }
+                        }
+                    }
+                    None => {
+                        tracing::warn!("file event channel closed");
+                        break;
+                    }
+                }
+            }
         }
     }
 
     tracing::info!("shutting down...");
-
-    let http_client = reqwest::Client::new();
-    let auth_read = auth.read().await;
-
-    while let Ok(event) = ws_rx.try_recv() {
-        if event.event_type == "upload" {
-            let server_file = sync::ServerFileMeta {
-                path: event.path.clone(),
-                rev_counter: 0,
-                hash: String::new(),
-                size: 0,
-                mtime: 0,
-            };
-            let _ = sync::download_file(&db, vault_path, &http_client, &auth_read, &vault_id, &server_file).await;
-        } else if event.event_type == "delete" {
-            let local = db.get_file(&event.path).ok().flatten();
-            if let Some(entry) = local {
-                if entry.pending_upload {
-                    let full_path = vault_path.join(&event.path);
-                    if let Ok(content) = std::fs::read(&full_path) {
-                        let _ = conflict::write_conflict_backup(vault_path, &event.path, &device_id, &content);
-                    }
-                } else {
-                    let full_path = vault_path.join(&event.path);
-                    let _ = std::fs::remove_file(&full_path);
-                }
-                db.mark_deleted(&event.path)?;
-            }
-        }
-        db.set_last_seen_seq(&vault_id, event.seq)?;
-    }
-
-    while let Ok(event) = file_rx.try_recv() {
-        match event {
-            watcher::FileEvent::Create(path) | watcher::FileEvent::Modify(path) => {
-                let _ = sync::upload_single(&db, vault_path, &auth_read, &vault_id, &path).await;
-            }
-            watcher::FileEvent::Remove(path) => {
-                if let Some(entry) = db.get_file(&path).ok().flatten() {
-                    let _ = sync::delete_file_remote(&http_client, &auth_read, &vault_id, &path, entry.rev_counter).await;
-                    let _ = db.mark_deleted(&path);
-                }
-            }
-            watcher::FileEvent::Rename { from, to } => {
-                if let Some(entry) = db.get_file(&from).ok().flatten() {
-                    let _ = sync::delete_file_remote(&http_client, &auth_read, &vault_id, &from, entry.rev_counter).await;
-                    let _ = db.mark_deleted(&from);
-                }
-                let _ = sync::upload_single(&db, vault_path, &auth_read, &vault_id, &to).await;
-            }
-        }
-    }
 
     db.checkpoint()?;
     lock.release()?;
@@ -630,5 +728,85 @@ fn cmd_uninstall() -> Result<()> {
     } else {
         anyhow::bail!("system service uninstall not supported on this platform");
     }
+    Ok(())
+}
+
+async fn cmd_doctor(json: bool) -> Result<()> {
+    let result = doctor::run_doctor(json).await?;
+    std::process::exit(result.exit_code);
+}
+
+async fn cmd_rename(old_path: &str, new_path: &str) -> Result<()> {
+    let cfg = config::AppConfig::load()?;
+    cfg.validate()?;
+
+    let mut auth_state = auth::AuthState::load_from_keyring(
+        &cfg.server_url,
+        &cfg.username,
+        &cfg.device_id,
+    )?
+    .ok_or_else(|| anyhow::anyhow!("not logged in. Run 'obsync login' first"))?;
+
+    let client = reqwest::Client::new();
+    auth::ensure_valid_token(&client, &mut auth_state).await?;
+
+    let vault = cfg.active_vault().unwrap();
+    let vault_path = Path::new(&vault.vault_path);
+
+    let db_path = config::AppConfig::config_dir().join("index.db");
+    let db = db::LocalDb::open(&db_path)?;
+
+    let expected_rev = db.get_file(old_path)?.map(|e| e.rev_counter).unwrap_or(0);
+
+    let url = format!(
+        "{}/api/vault/{}/rename",
+        cfg.server_url.trim_end_matches('/'),
+        vault.vault_id
+    );
+
+    let resp = client
+        .post(&url)
+        .header("Authorization", format!("Bearer {}", auth_state.access_token))
+        .header("X-Device-ID", &cfg.device_id)
+        .json(&serde_json::json!({
+            "old_path": old_path,
+            "new_path": new_path,
+            "expected_rev": expected_rev,
+        }))
+        .send()
+        .await?;
+
+    if resp.status().is_success() {
+        let old_full = vault_path.join(old_path);
+        let new_full = vault_path.join(new_path);
+        if let Some(parent) = new_full.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        if old_full.exists() {
+            std::fs::rename(&old_full, &new_full)?;
+        }
+
+        if let Some(entry) = db.get_file(old_path)? {
+            db.upsert_file(&db::FileEntry {
+                path: new_path.to_string(),
+                rev_counter: entry.rev_counter + 1,
+                hash: entry.hash,
+                size: entry.size,
+                mtime: entry.mtime,
+                local_mtime: entry.local_mtime,
+                pending_upload: false,
+                deleted: false,
+                updated_at: 0,
+            })?;
+            db.remove_file(old_path)?;
+        }
+
+        println!("renamed: {} -> {}", old_path, new_path);
+    } else {
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        anyhow::bail!("rename failed ({}): {}", status, text);
+    }
+
     Ok(())
 }

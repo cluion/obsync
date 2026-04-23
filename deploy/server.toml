@@ -1,0 +1,15 @@
+[server]
+listen = "0.0.0.0:8080"
+
+[storage]
+data_dir = "./data"
+db_path = "obsync.db"
+min_free_mb = 1024
+
+[compatibility]
+min_client_version = "0.1.0"
+api_version = 1
+min_supported_api_version = 1
+
+[auth]
+jwt_secret = ""
