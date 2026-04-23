@@ -11,6 +11,11 @@ type Config struct {
 	Server       ServerConfig       `toml:"server"`
 	Storage      StorageConfig      `toml:"storage"`
 	Compatibility CompatibilityConfig `toml:"compatibility"`
+	Auth         AuthConfig         `toml:"auth"`
+}
+
+type AuthConfig struct {
+	JWTSecret string `toml:"jwt_secret"`
 }
 
 type ServerConfig struct {

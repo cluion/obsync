@@ -12,53 +12,34 @@ pub struct VersionResponse {
     pub min_supported_api_version: i32,
 }
 
-pub fn check_version(server_url: &str) -> Result<VersionResponse> {
+pub async fn check_version_async(server_url: &str) -> Result<VersionResponse> {
     let url = format!("{}/api/version", server_url.trim_end_matches('/'));
-    let client = reqwest::blocking::Client::new();
+    let client = reqwest::Client::new();
     let resp = client
         .get(&url)
         .send()
-        .with_context(|| format!("Cannot connect to server at {}. Is the server running?", server_url))?;
+        .await
+        .with_context(|| format!("Cannot connect to server at {}", server_url))?;
 
     if !resp.status().is_success() {
-        anyhow::bail!(
-            "Server returned unexpected response: {}",
-            resp.status()
-        );
+        anyhow::bail!("Server returned unexpected response: {}", resp.status());
     }
 
-    let version: VersionResponse = resp
-        .json()
-        .context("failed to parse version response")?;
+    let version: VersionResponse = resp.json().await.context("failed to parse version response")?;
 
-    if !is_compatible(&version) {
-        if compare_versions(CLIENT_VERSION, &version.min_client_version) == std::cmp::Ordering::Less {
-            anyhow::bail!(
-                "Client version too old. Server requires >= {}. Run `obsync update`.",
-                version.min_client_version
-            );
-        }
-        if CLIENT_API_VERSION < version.min_supported_api_version {
-            anyhow::bail!(
-                "API version incompatible. Server requires API >= {}.",
-                version.min_supported_api_version
-            );
-        }
+    if compare_versions(CLIENT_VERSION, &version.min_client_version) == std::cmp::Ordering::Less {
+        anyhow::bail!(
+            "Client version too old. Server requires >= {}.",
+            version.min_client_version
+        );
     }
 
     Ok(version)
 }
 
-fn is_compatible(version: &VersionResponse) -> bool {
-    compare_versions(CLIENT_VERSION, &version.min_client_version) != std::cmp::Ordering::Less
-        && CLIENT_API_VERSION >= version.min_supported_api_version
-}
-
 pub fn compare_versions(a: &str, b: &str) -> std::cmp::Ordering {
     let parse = |v: &str| -> Vec<i32> {
-        v.split('.')
-            .filter_map(|s| s.parse().ok())
-            .collect()
+        v.split('.').filter_map(|s| s.parse().ok()).collect()
     };
     let va = parse(a);
     let vb = parse(b);

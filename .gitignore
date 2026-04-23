@@ -12,6 +12,7 @@ Thumbs.db
 # Go
 apps/server/bin/
 apps/server/tmp/
+bin/
 *.exe
 *.exe~
 *.dll

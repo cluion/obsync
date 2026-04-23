@@ -20,6 +20,8 @@ fn test_upsert_and_get() {
         size: 100,
         mtime: 1713769200,
         local_mtime: 1713769200,
+        pending_upload: false,
+        deleted: false,
         updated_at: 0,
     };
     db.upsert_file(&entry).unwrap();
@@ -42,6 +44,8 @@ fn test_upsert_updates_existing() {
         size: 50,
         mtime: 1000,
         local_mtime: 1000,
+        pending_upload: false,
+        deleted: false,
         updated_at: 0,
     };
     db.upsert_file(&entry).unwrap();
@@ -53,6 +57,8 @@ fn test_upsert_updates_existing() {
         size: 75,
         mtime: 2000,
         local_mtime: 2000,
+        pending_upload: false,
+        deleted: false,
         updated_at: 0,
     };
     db.upsert_file(&updated).unwrap();
@@ -100,6 +106,8 @@ fn test_get_all_files() {
             size: i * 10,
             mtime: i * 1000,
             local_mtime: i * 1000,
+            pending_upload: false,
+            deleted: false,
             updated_at: 0,
         };
         db.upsert_file(&entry).unwrap();

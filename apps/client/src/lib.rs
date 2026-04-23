@@ -1,4 +1,10 @@
+pub mod auth;
 pub mod config;
+pub mod conflict;
+pub mod daemon;
 pub mod db;
 pub mod scanner;
+pub mod sync;
 pub mod version;
+pub mod watcher;
+pub mod ws;

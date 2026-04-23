@@ -62,6 +62,10 @@ func (s *MetadataStore) Close() error {
 	return s.db.Close()
 }
 
+func (s *MetadataStore) DB() *sql.DB {
+	return s.db
+}
+
 func (s *MetadataStore) Get(vaultID, path string) (*FileMetadata, error) {
 	row := s.db.QueryRow(
 		`SELECT vault_id, path, rev_counter, hash, size, mtime, deleted, updated_at
