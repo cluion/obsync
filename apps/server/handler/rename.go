@@ -3,13 +3,11 @@ package handler
 import (
 	"encoding/json"
 	"fmt"
-	"log/slog"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/obsync/server/broadcaster"
 	"github.com/obsync/server/store"
@@ -95,12 +93,7 @@ func (h *RenameHandler) renameDir(w http.ResponseWriter, _ *http.Request, vaultI
 	os.MkdirAll(filepath.Dir(newFullPath), 0755)
 	os.Rename(oldFullPath, newFullPath)
 
-	// Log and broadcast rename event
-	now := time.Now().Unix()
-	seq, err := h.eventLog.Insert(nil, vaultID, "rename", newClean, "", oldClean, deviceID, now)
-	if err != nil {
-		slog.Error("failed to log rename event", "error", err)
-	}
+	// Broadcast handles event log insertion
 	h.broadcast(vaultID, "rename", newClean, "", oldClean, deviceID)
 
 	w.Header().Set("Content-Type", "application/json")
@@ -108,7 +101,6 @@ func (h *RenameHandler) renameDir(w http.ResponseWriter, _ *http.Request, vaultI
 		"renamed":  count,
 		"old_path": oldClean,
 		"new_path": newClean,
-		"seq":      seq,
 	})
 }
 
@@ -145,12 +137,7 @@ func (h *RenameHandler) renameFile(w http.ResponseWriter, _ *http.Request, vault
 	}
 	rev := fmt.Sprintf("v%d_%s", meta.RevCounter, shortHash)
 
-	// Log and broadcast rename event
-	now := time.Now().Unix()
-	seq, err := h.eventLog.Insert(nil, vaultID, "rename", newClean, rev, oldClean, deviceID, now)
-	if err != nil {
-		slog.Error("failed to log rename event", "error", err)
-	}
+	// Broadcast handles event log insertion
 	h.broadcast(vaultID, "rename", newClean, rev, oldClean, deviceID)
 
 	w.Header().Set("Content-Type", "application/json")
@@ -159,7 +146,6 @@ func (h *RenameHandler) renameFile(w http.ResponseWriter, _ *http.Request, vault
 		"old_path":    oldClean,
 		"rev_counter": meta.RevCounter,
 		"rev":         rev,
-		"seq":         seq,
 	})
 }
 

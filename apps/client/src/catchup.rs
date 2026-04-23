@@ -122,9 +122,11 @@ async fn process_events(
                 result.deleted += 1;
             }
             "rename" => {
-                if !event.old_path.is_empty() {
-                    let old_full = vault_path.join(&event.old_path);
-                    let new_full = vault_path.join(&event.path);
+                let norm_old = normalize_path(&event.old_path);
+                let norm_new = normalize_path(&event.path);
+                if !norm_old.is_empty() {
+                    let old_full = vault_path.join(&norm_old);
+                    let new_full = vault_path.join(&norm_new);
                     if let Some(parent) = new_full.parent() {
                         let _ = std::fs::create_dir_all(parent);
                     }
@@ -133,9 +135,9 @@ async fn process_events(
                             tracing::error!("catchup rename error: {}", e);
                             result.errors += 1;
                         } else {
-                            if let Some(entry) = db.get_file(&event.old_path).ok().flatten() {
+                            if let Some(entry) = db.get_file(&norm_old).ok().flatten() {
                                 let _ = db.upsert_file(&crate::db::FileEntry {
-                                    path: event.path.clone(),
+                                    path: norm_new.clone(),
                                     rev_counter: entry.rev_counter + 1,
                                     hash: entry.hash,
                                     size: entry.size,
@@ -145,7 +147,7 @@ async fn process_events(
                                     deleted: false,
                                     updated_at: 0,
                                 });
-                                let _ = db.remove_file(&event.old_path);
+                                let _ = db.remove_file(&norm_old);
                             }
                         }
                     }
@@ -185,4 +187,24 @@ async fn full_metadata_sync(
     result.skipped += sync_result.skipped;
     result.errors += sync_result.errors;
     Ok(())
+}
+
+/// Normalize path for cross-platform compatibility
+pub fn normalize_path(path: &str) -> String {
+    let normalized = path.replace('\\', "/");
+    #[cfg(target_os = "windows")]
+    let normalized = normalized.to_lowercase();
+    normalized
+}
+
+/// Compare paths with OS-appropriate case sensitivity
+pub fn paths_match(a: &str, b: &str) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        a.to_lowercase().replace('\\', "/") == b.to_lowercase().replace('\\', "/")
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        a.replace('\\', "/") == b.replace('\\', "/")
+    }
 }

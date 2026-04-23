@@ -406,3 +406,83 @@ pub async fn delete_file_remote(
 
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::LocalDb;
+    use crate::scanner::ScannedFile;
+    use std::path::Path;
+
+    fn make_scanned(path: &str, hash: &str) -> ScannedFile {
+        ScannedFile { path: path.to_string(), hash: hash.to_string(), size: 100, mtime: 1000 }
+    }
+
+    fn make_server(path: &str, hash: &str, rev: i64) -> ServerFileMeta {
+        ServerFileMeta { path: path.to_string(), rev_counter: rev, hash: hash.to_string(), size: 100, mtime: 1000 }
+    }
+
+    #[test]
+    fn test_sync_plan_local_only() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = LocalDb::open(&dir.path().join("test.db")).unwrap();
+        let scanned = vec![make_scanned("new.md", "hash1")];
+        let server = vec![];
+        let plan = build_sync_plan(&db, &scanned, &server);
+        assert_eq!(plan.to_upload.len(), 1);
+        assert_eq!(plan.to_download.len(), 0);
+    }
+
+    #[test]
+    fn test_sync_plan_server_only() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = LocalDb::open(&dir.path().join("test.db")).unwrap();
+        let scanned = vec![];
+        let server = vec![make_server("remote.md", "hash1", 1)];
+        let plan = build_sync_plan(&db, &scanned, &server);
+        assert_eq!(plan.to_upload.len(), 0);
+        assert_eq!(plan.to_download.len(), 1);
+    }
+
+    #[test]
+    fn test_sync_plan_same_hash() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = LocalDb::open(&dir.path().join("test.db")).unwrap();
+        let scanned = vec![make_scanned("file.md", "hash1")];
+        let server = vec![make_server("file.md", "hash1", 1)];
+        let plan = build_sync_plan(&db, &scanned, &server);
+        assert_eq!(plan.to_skip.len(), 1);
+        assert_eq!(plan.to_upload.len(), 0);
+        assert_eq!(plan.to_download.len(), 0);
+    }
+
+    #[test]
+    fn test_sync_plan_different_hash_client_ahead() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = LocalDb::open(&dir.path().join("test.db")).unwrap();
+        // No local entry in db, so expected_rev defaults to server's rev (1)
+        // which equals server rev -> client should upload
+        let scanned = vec![make_scanned("file.md", "hash_local")];
+        let server = vec![make_server("file.md", "hash_server", 1)];
+        let plan = build_sync_plan(&db, &scanned, &server);
+        assert_eq!(plan.to_upload.len(), 1);
+    }
+
+    #[test]
+    fn test_sync_plan_different_hash_server_ahead() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = LocalDb::open(&dir.path().join("test.db")).unwrap();
+        // Local has rev 1, server has rev 2 -> server is ahead, download
+        db.upsert_file(&crate::db::FileEntry {
+            path: "file.md".to_string(),
+            rev_counter: 1,
+            hash: "hash_local".to_string(),
+            size: 100, mtime: 1000, local_mtime: 1000,
+            pending_upload: false, deleted: false, updated_at: 0,
+        }).unwrap();
+        let scanned = vec![make_scanned("file.md", "hash_local")];
+        let server = vec![make_server("file.md", "hash_server", 2)];
+        let plan = build_sync_plan(&db, &scanned, &server);
+        assert_eq!(plan.to_download.len(), 1);
+    }
+}

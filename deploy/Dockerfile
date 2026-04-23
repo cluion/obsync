@@ -1,5 +1,6 @@
 # Build stage for Go server
 FROM golang:1.23-alpine AS server-builder
+RUN apk add --no-cache gcc musl-dev
 WORKDIR /build
 COPY apps/server/go.mod apps/server/go.sum ./
 RUN go mod download
