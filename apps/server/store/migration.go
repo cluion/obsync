@@ -6,7 +6,7 @@ import (
 	"log/slog"
 )
 
-const currentSchemaVersion = 2
+const currentSchemaVersion = 3
 
 var migrations = map[int]string{
 	1: `CREATE TABLE IF NOT EXISTS schema_version (
@@ -21,6 +21,19 @@ var migrations = map[int]string{
 		manifest TEXT,
 		created_at INTEGER NOT NULL DEFAULT (strftime('%s','now'))
 	);`,
+	3: `CREATE TABLE IF NOT EXISTS sync_keys (
+		id          TEXT PRIMARY KEY,
+		key_hash    TEXT NOT NULL UNIQUE,
+		user_id     TEXT NOT NULL REFERENCES users(id),
+		ttl_seconds INTEGER NOT NULL DEFAULT 86400,
+		max_uses    INTEGER NOT NULL DEFAULT 1,
+		use_count   INTEGER NOT NULL DEFAULT 0,
+		revoked     INTEGER NOT NULL DEFAULT 0,
+		created_at  INTEGER NOT NULL DEFAULT (strftime('%s','now')),
+		expires_at  INTEGER NOT NULL
+	);
+	CREATE INDEX IF NOT EXISTS idx_sync_keys_user ON sync_keys(user_id);
+	CREATE INDEX IF NOT EXISTS idx_sync_keys_hash ON sync_keys(key_hash);`,
 }
 
 func RunMigrations(db *sql.DB) error {

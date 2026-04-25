@@ -20,7 +20,23 @@ pub struct VaultConfig {
     pub vault_id: String,
     pub ignore_patterns: Vec<String>,
     pub sync_obsidian_config: bool,
+    pub obsidian_policy: ObsidianPolicy,
+    pub obsidian_exclude: Vec<String>,
     pub max_file_size: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum ObsidianPolicy {
+    Sync,
+    Ignore,
+    Manual,
+}
+
+impl Default for ObsidianPolicy {
+    fn default() -> Self {
+        ObsidianPolicy::Ignore
+    }
 }
 
 impl Default for AppConfig {
@@ -49,6 +65,11 @@ impl Default for VaultConfig {
                 "*.sync-deleted-*".to_string(),
             ],
             sync_obsidian_config: false,
+            obsidian_policy: ObsidianPolicy::Ignore,
+            obsidian_exclude: vec![
+                "workspace.json".to_string(),
+                "workspace-mobile.json".to_string(),
+            ],
             max_file_size: "100MB".to_string(),
         }
     }

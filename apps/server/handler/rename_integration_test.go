@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/obsync/server/broadcaster"
+	"github.com/obsync/server/storage"
 	"github.com/obsync/server/store"
 )
 
@@ -27,7 +28,7 @@ func setupRenameIntegration(t *testing.T) (*RenameHandler, *store.MetadataStore,
 		t.Fatal(err)
 	}
 	bm := broadcaster.NewManager(eventLogStore)
-	handler := NewRenameHandlerWithBroadcast(metaStore, eventLogStore, bm, tmpDir)
+	handler := NewRenameHandlerWithBroadcast(metaStore, eventLogStore, bm, storage.NewDiskStorage(tmpDir), tmpDir)
 	return handler, metaStore, "vault1"
 }
 

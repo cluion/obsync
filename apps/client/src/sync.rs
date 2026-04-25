@@ -248,18 +248,38 @@ async fn handle_upload_conflict(
     vault_id: &str,
     file: &ScannedFile,
 ) -> Result<()> {
-    let local_content = fs::read(vault_path.join(&file.path))?;
+    if file.path.starts_with(".obsidian/") {
+        // Local-wins strategy for .obsidian files: keep local, backup server version
+        let server_meta = ServerFileMeta {
+            path: file.path.clone(),
+            rev_counter: 0,
+            hash: String::new(),
+            size: 0,
+            mtime: 0,
+        };
 
-    conflict::write_conflict_backup(vault_path, &file.path, &auth.device_id, &local_content)?;
+        // Download server version to a conflict backup (don't replace local)
+        let server_content = download_content_only(client, auth, vault_id, &server_meta.path).await;
+        if let Ok(content) = server_content {
+            let _ = conflict::write_conflict_backup(vault_path, &file.path, &auth.device_id, &content);
+        }
 
-    let server_meta = ServerFileMeta {
-        path: file.path.clone(),
-        rev_counter: 0,
-        hash: String::new(),
-        size: 0,
-        mtime: 0,
-    };
-    download_file(db, vault_path, client, auth, vault_id, &server_meta).await
+        // Force upload local version (retry without expected_rev)
+        force_upload(db, vault_path, client, auth, vault_id, file).await
+    } else {
+        // Standard conflict: server wins, backup local
+        let local_content = fs::read(vault_path.join(&file.path))?;
+        conflict::write_conflict_backup(vault_path, &file.path, &auth.device_id, &local_content)?;
+
+        let server_meta = ServerFileMeta {
+            path: file.path.clone(),
+            rev_counter: 0,
+            hash: String::new(),
+            size: 0,
+            mtime: 0,
+        };
+        download_file(db, vault_path, client, auth, vault_id, &server_meta).await
+    }
 }
 
 pub async fn download_file(
@@ -484,5 +504,76 @@ mod tests {
         let server = vec![make_server("file.md", "hash_server", 2)];
         let plan = build_sync_plan(&db, &scanned, &server);
         assert_eq!(plan.to_download.len(), 1);
+    }
+}
+
+async fn download_content_only(
+    client: &reqwest::Client,
+    auth: &crate::auth::AuthState,
+    vault_id: &str,
+    path: &str,
+) -> Result<Vec<u8>> {
+    let url = format!(
+        "{}/api/vault/{}/files/{}",
+        auth.server_url.trim_end_matches('/'), vault_id, path
+    );
+    let resp = client
+        .get(&url)
+        .header("Authorization", format!("Bearer {}", auth.access_token))
+        .send()
+        .await?;
+    if !resp.status().is_success() {
+        anyhow::bail!("download failed: {}", resp.status());
+    }
+    Ok(resp.bytes().await?.to_vec())
+}
+
+async fn force_upload(
+    db: &LocalDb,
+    vault_path: &Path,
+    client: &reqwest::Client,
+    auth: &crate::auth::AuthState,
+    vault_id: &str,
+    file: &ScannedFile,
+) -> Result<()> {
+    let full_path = vault_path.join(&file.path);
+    let content = fs::read(&full_path)?;
+
+    let url = format!(
+        "{}/api/vault/{}/files/{}",
+        auth.server_url.trim_end_matches('/'), vault_id, file.path
+    );
+
+    let resp = client
+        .put(&url)
+        .header("Authorization", format!("Bearer {}", auth.access_token))
+        .header("X-File-Hash", &file.hash)
+        .header("X-File-Mtime", file.mtime.to_string())
+        .body(content)
+        .send()
+        .await?;
+
+    if resp.status().is_success() {
+        let rev_counter = resp
+            .headers()
+            .get("X-Rev-Counter")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<i64>().ok())
+            .unwrap_or(0);
+
+        db.upsert_file(&FileEntry {
+            path: file.path.clone(),
+            rev_counter,
+            hash: file.hash.clone(),
+            size: file.size as i64,
+            mtime: file.mtime,
+            local_mtime: file.mtime,
+            pending_upload: false,
+            deleted: false,
+            updated_at: 0,
+        })?;
+        Ok(())
+    } else {
+        anyhow::bail!("force upload failed: {}", resp.status())
     }
 }

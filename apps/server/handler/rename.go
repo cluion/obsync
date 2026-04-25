@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/obsync/server/broadcaster"
+	"github.com/obsync/server/storage"
 	"github.com/obsync/server/store"
 	"github.com/obsync/server/util"
 )
@@ -18,11 +19,12 @@ type RenameHandler struct {
 	store     *store.MetadataStore
 	eventLog  *store.EventLogStore
 	broadcast func(vaultID, eventType, path, rev, oldPath, deviceID string)
+	fileStore storage.FileStorage
 	dataDir   string
 }
 
-func NewRenameHandler(s *store.MetadataStore, el *store.EventLogStore, broadcast func(vaultID, eventType, path, rev, oldPath, deviceID string), dataDir string) *RenameHandler {
-	return &RenameHandler{store: s, eventLog: el, broadcast: broadcast, dataDir: dataDir}
+func NewRenameHandler(s *store.MetadataStore, el *store.EventLogStore, broadcast func(vaultID, eventType, path, rev, oldPath, deviceID string), fs storage.FileStorage, dataDir string) *RenameHandler {
+	return &RenameHandler{store: s, eventLog: el, broadcast: broadcast, fileStore: fs, dataDir: dataDir}
 }
 
 type RenameRequest struct {
@@ -88,12 +90,8 @@ func (h *RenameHandler) renameDir(w http.ResponseWriter, _ *http.Request, vaultI
 		return
 	}
 
-	// Rename physical directory
-	newFullPath := filepath.Join(vaultDir, newClean)
-	os.MkdirAll(filepath.Dir(newFullPath), 0755)
-	os.Rename(oldFullPath, newFullPath)
+	_ = h.fileStore.Rename(vaultID, oldClean, newClean)
 
-	// Broadcast handles event log insertion
 	h.broadcast(vaultID, "rename", newClean, "", oldClean, deviceID)
 
 	w.Header().Set("Content-Type", "application/json")
@@ -126,10 +124,7 @@ func (h *RenameHandler) renameFile(w http.ResponseWriter, _ *http.Request, vault
 		return
 	}
 
-	// Rename physical file
-	newFilePath := filepath.Join(vaultDir, newClean)
-	os.MkdirAll(filepath.Dir(newFilePath), 0755)
-	os.Rename(oldFullPath, newFilePath)
+	_ = h.fileStore.Rename(vaultID, oldClean, newClean)
 
 	shortHash := meta.Hash
 	if len(shortHash) > 6 {
@@ -137,7 +132,6 @@ func (h *RenameHandler) renameFile(w http.ResponseWriter, _ *http.Request, vault
 	}
 	rev := fmt.Sprintf("v%d_%s", meta.RevCounter, shortHash)
 
-	// Broadcast handles event log insertion
 	h.broadcast(vaultID, "rename", newClean, rev, oldClean, deviceID)
 
 	w.Header().Set("Content-Type", "application/json")
@@ -149,10 +143,9 @@ func (h *RenameHandler) renameFile(w http.ResponseWriter, _ *http.Request, vault
 	})
 }
 
-// NewRenameHandlerWithBroadcast creates a RenameHandler wired to the broadcast Manager.
-func NewRenameHandlerWithBroadcast(s *store.MetadataStore, el *store.EventLogStore, mgr *broadcaster.Manager, dataDir string) *RenameHandler {
+func NewRenameHandlerWithBroadcast(s *store.MetadataStore, el *store.EventLogStore, mgr *broadcaster.Manager, fs storage.FileStorage, dataDir string) *RenameHandler {
 	broadcastFn := func(vaultID, eventType, path, rev, oldPath, deviceID string) {
 		mgr.GetOrCreate(vaultID).Publish(eventType, path, rev, oldPath, deviceID)
 	}
-	return NewRenameHandler(s, el, broadcastFn, dataDir)
+	return NewRenameHandler(s, el, broadcastFn, fs, dataDir)
 }

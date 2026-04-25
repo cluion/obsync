@@ -15,6 +15,7 @@ import (
 	"github.com/obsync/server/broadcaster"
 	"github.com/obsync/server/handler"
 	"github.com/obsync/server/middleware"
+	"github.com/obsync/server/storage"
 	"github.com/obsync/server/store"
 	"golang.org/x/term"
 )
@@ -89,6 +90,34 @@ func main() {
 		os.Exit(1)
 	}
 
+	// Initialize storage backend
+	var fileStorage storage.FileStorage
+	switch cfg.Storage.Backend {
+	case "s3":
+		s3Storage, err := storage.NewS3Storage(storage.S3Config{
+			Endpoint:     cfg.Storage.S3.Endpoint,
+			Region:       cfg.Storage.S3.Region,
+			Bucket:       cfg.Storage.S3.Bucket,
+			AccessKey:    cfg.Storage.S3.AccessKey,
+			SecretKey:    cfg.Storage.S3.SecretKey,
+			PathPrefix:   cfg.Storage.S3.PathPrefix,
+			UsePathStyle: cfg.Storage.S3.UsePathStyle,
+		})
+		if err != nil {
+			slog.Error("failed to initialize S3 storage", "error", err)
+			os.Exit(1)
+		}
+		if err := s3Storage.HealthCheck(); err != nil {
+			slog.Error("S3 health check failed", "error", err)
+			os.Exit(1)
+		}
+		fileStorage = s3Storage
+		slog.Info("using S3 storage backend", "bucket", cfg.Storage.S3.Bucket)
+	default:
+		fileStorage = storage.NewDiskStorage(cfg.Storage.DataDir)
+		slog.Info("using disk storage backend", "data_dir", cfg.Storage.DataDir)
+	}
+
 	diskMonitor := store.NewDiskMonitor(cfg.Storage.DataDir, cfg.Storage.MinFreeMB)
 	diskMonitor.Start()
 	defer diskMonitor.Stop()
@@ -116,19 +145,31 @@ func main() {
 	mux.HandleFunc("POST /api/auth/login", authHandler.Login)
 	mux.HandleFunc("POST /api/auth/refresh", authHandler.Refresh)
 
+	syncKeyStore, err := store.NewSyncKeyStore(metaStore.DB())
+	if err != nil {
+		slog.Error("failed to initialize sync key store", "error", err)
+		os.Exit(1)
+	}
+
+	syncKeyHandler := handler.NewSyncKeyHandler(syncKeyStore, authStore, cfg.Auth.JWTSecret)
+	mux.HandleFunc("POST /api/sync-keys/generate", syncKeyHandler.Generate)
+	mux.HandleFunc("GET /api/sync-keys", syncKeyHandler.List)
+	mux.HandleFunc("POST /api/sync-keys/revoke", syncKeyHandler.Revoke)
+	mux.HandleFunc("POST /api/sync-keys/pair", syncKeyHandler.Pair)
+
 	deviceHandler := handler.NewDeviceHandler(authStore)
 	mux.HandleFunc("POST /api/devices", deviceHandler.Register)
 	mux.HandleFunc("GET /api/devices", deviceHandler.List)
 	mux.HandleFunc("DELETE /api/devices/{id}", deviceHandler.Revoke)
 
-	fileHandler := handler.NewFileHandler(metaStore, cfg.Storage.DataDir, diskMonitor)
+	fileHandler := handler.NewFileHandler(metaStore, fileStorage, cfg.Storage.DataDir, diskMonitor)
 	mux.HandleFunc("PUT /api/vault/{vault_id}/files/{path...}", fileHandler.Upload)
 	mux.HandleFunc("GET /api/vault/{vault_id}/files/{path...}", fileHandler.Download)
 	mux.HandleFunc("DELETE /api/vault/{vault_id}/files/{path...}", fileHandler.Delete)
 	mux.HandleFunc("GET /api/vault/{vault_id}/metadata", fileHandler.ListMetadata)
 
 	// Rename endpoint
-	renameHandler := handler.NewRenameHandlerWithBroadcast(metaStore, eventLogStore, broadcastManager, cfg.Storage.DataDir)
+	renameHandler := handler.NewRenameHandlerWithBroadcast(metaStore, eventLogStore, broadcastManager, fileStorage, cfg.Storage.DataDir)
 	mux.HandleFunc("POST /api/vault/{vault_id}/rename", renameHandler.Rename)
 
 	wsHandler := handler.NewWSHandler(broadcastManager, cfg.Auth.JWTSecret, authStore)
@@ -152,6 +193,7 @@ func main() {
 		"/api/auth/login",
 		"/api/auth/refresh",
 		"/api/health",
+		"/api/sync-keys/pair",
 	})
 
 	srv := &http.Server{

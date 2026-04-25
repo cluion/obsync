@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/obsync/server/storage"
 	"github.com/obsync/server/store"
 )
 
@@ -37,7 +38,7 @@ func setupRenameHandler(t *testing.T) (*RenameHandler, string) {
 	// Use a simple no-op broadcast function for testing.
 	broadcast := func(vaultID, eventType, path, rev, oldPath, deviceID string) {}
 
-	h := NewRenameHandler(metaStore, eventLogStore, broadcast, tmpDir)
+	h := NewRenameHandler(metaStore, eventLogStore, broadcast, storage.NewDiskStorage(tmpDir), tmpDir)
 	return h, vaultID
 }
 

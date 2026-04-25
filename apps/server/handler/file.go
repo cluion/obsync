@@ -8,23 +8,24 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
-	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 
+	"github.com/obsync/server/storage"
 	"github.com/obsync/server/store"
 	"github.com/obsync/server/util"
 )
 
 type FileHandler struct {
 	store   *store.MetadataStore
-	dataDir string
+	storage storage.FileStorage
 	disk    *store.DiskMonitor
+	dataDir string
 }
 
-func NewFileHandler(s *store.MetadataStore, dataDir string, disk *store.DiskMonitor) *FileHandler {
-	return &FileHandler{store: s, dataDir: dataDir, disk: disk}
+func NewFileHandler(s *store.MetadataStore, fs storage.FileStorage, dataDir string, disk *store.DiskMonitor) *FileHandler {
+	return &FileHandler{store: s, storage: fs, dataDir: dataDir, disk: disk}
 }
 
 func (h *FileHandler) Upload(w http.ResponseWriter, r *http.Request) {
@@ -36,7 +37,7 @@ func (h *FileHandler) Upload(w http.ResponseWriter, r *http.Request) {
 	vaultID := r.PathValue("vault_id")
 	relPath := r.PathValue("path")
 
-	cleanPath, err := util.SanitizePath(relPath, h.vaultDir(vaultID))
+	cleanPath, err := util.SanitizePath(relPath, filepath.Join(h.dataDir, "files", vaultID))
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
@@ -78,23 +79,8 @@ func (h *FileHandler) Upload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	destPath := filepath.Join(h.vaultDir(vaultID), cleanPath)
-	if err := os.MkdirAll(filepath.Dir(destPath), 0755); err != nil {
-		slog.Error("failed to create directory", "path", filepath.Dir(destPath), "error", err)
-		http.Error(w, "internal error", http.StatusInternalServerError)
-		return
-	}
-
-	tmpPath := destPath + ".tmp"
-	if err := os.WriteFile(tmpPath, body, 0644); err != nil {
-		slog.Error("failed to write temp file", "path", tmpPath, "error", err)
-		http.Error(w, "internal error", http.StatusInternalServerError)
-		return
-	}
-
-	if err := os.Rename(tmpPath, destPath); err != nil {
-		os.Remove(tmpPath)
-		slog.Error("failed to rename temp file", "error", err)
+	if err := h.storage.Write(vaultID, cleanPath, body); err != nil {
+		slog.Error("failed to write file", "path", cleanPath, "error", err)
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
@@ -118,7 +104,7 @@ func (h *FileHandler) Download(w http.ResponseWriter, r *http.Request) {
 	vaultID := r.PathValue("vault_id")
 	relPath := r.PathValue("path")
 
-	cleanPath, err := util.SanitizePath(relPath, h.vaultDir(vaultID))
+	cleanPath, err := util.SanitizePath(relPath, filepath.Join(h.dataDir, "files", vaultID))
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
@@ -134,10 +120,9 @@ func (h *FileHandler) Download(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	filePath := filepath.Join(h.vaultDir(vaultID), cleanPath)
-	data, err := os.ReadFile(filePath)
+	data, err := h.storage.Read(vaultID, cleanPath)
 	if err != nil {
-		slog.Error("failed to read file", "path", filePath, "error", err)
+		slog.Error("failed to read file", "path", cleanPath, "error", err)
 		http.Error(w, "file not found", http.StatusNotFound)
 		return
 	}
@@ -211,15 +196,11 @@ func (h *FileHandler) ListMetadata(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(resp)
 }
 
-func (h *FileHandler) vaultDir(vaultID string) string {
-	return filepath.Join(h.dataDir, "files", vaultID)
-}
-
 func (h *FileHandler) Delete(w http.ResponseWriter, r *http.Request) {
 	vaultID := r.PathValue("vault_id")
 	relPath := r.PathValue("path")
 
-	cleanPath, err := util.SanitizePath(relPath, h.vaultDir(vaultID))
+	cleanPath, err := util.SanitizePath(relPath, filepath.Join(h.dataDir, "files", vaultID))
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
@@ -243,9 +224,7 @@ func (h *FileHandler) Delete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Delete physical file
-	filePath := filepath.Join(h.vaultDir(vaultID), cleanPath)
-	os.Remove(filePath)
+	_ = h.storage.Delete(vaultID, cleanPath)
 
 	w.WriteHeader(http.StatusNoContent)
 }

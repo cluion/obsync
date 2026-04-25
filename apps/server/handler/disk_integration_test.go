@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/obsync/server/storage"
 	"github.com/obsync/server/store"
 )
 
@@ -23,7 +24,7 @@ func TestUploadRejected_WhenDiskLow(t *testing.T) {
 	dm.Start()
 	defer dm.Stop()
 
-	fh := NewFileHandler(metaStore, tmpDir, dm)
+	fh := NewFileHandler(metaStore, storage.NewDiskStorage(tmpDir), tmpDir, dm)
 
 	req := httptest.NewRequest(http.MethodPut, "/api/vault/v1/files/test.md", nil)
 	req.SetPathValue("vault_id", "v1")

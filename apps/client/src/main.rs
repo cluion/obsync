@@ -7,7 +7,9 @@ mod db;
 mod doctor;
 mod retry;
 mod scanner;
+mod synckey;
 mod sync;
+mod update;
 mod version;
 mod watcher;
 mod ws;
@@ -83,6 +85,53 @@ enum Commands {
         /// New file path (relative to vault root)
         new_path: String,
     },
+    /// Manage Sync Keys for device pairing
+    Key {
+        #[command(subcommand)]
+        action: KeyAction,
+    },
+    /// Pair with a server using a Sync Key
+    Pair {
+        /// Sync Key (starts with osk_)
+        key: String,
+        /// Device name
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// Update obsync to the latest version
+    Update {
+        /// Rollback to previous version
+        #[arg(long)]
+        rollback: bool,
+        /// Update channel (stable or beta)
+        #[arg(long, default_value = "stable")]
+        channel: String,
+    },
+    /// Generate shell completion scripts
+    Completion {
+        /// Shell type (bash, zsh, fish, powershell)
+        shell: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum KeyAction {
+    /// Generate a new Sync Key
+    Generate {
+        /// Time-to-live in seconds (default: 86400 = 24 hours)
+        #[arg(long)]
+        ttl: Option<i64>,
+        /// Maximum number of uses (default: 1)
+        #[arg(long)]
+        max_uses: Option<i64>,
+    },
+    /// List all Sync Keys
+    List,
+    /// Revoke a Sync Key
+    Revoke {
+        /// Key ID to revoke
+        key_id: String,
+    },
 }
 
 #[tokio::main]
@@ -104,6 +153,10 @@ async fn main() -> Result<()> {
         Commands::Uninstall => cmd_uninstall(),
         Commands::Doctor { json } => cmd_doctor(json).await,
         Commands::Rename { old_path, new_path } => cmd_rename(&old_path, &new_path).await,
+        Commands::Key { action } => cmd_key(action).await,
+        Commands::Pair { key, name } => cmd_pair(&key, name.as_deref()).await,
+        Commands::Update { rollback, channel } => cmd_update(rollback, &channel).await,
+        Commands::Completion { shell } => cmd_completion(&shell),
     }
 }
 
@@ -294,6 +347,7 @@ async fn cmd_daemon(foreground: bool) -> Result<()> {
         vault_path.to_path_buf(),
         vault.sync_obsidian_config,
         vault.ignore_patterns.clone(),
+        vault.obsidian_exclude.clone(),
         100 * 1024 * 1024,
     );
 
@@ -573,6 +627,16 @@ async fn cmd_status() -> Result<()> {
         }
     }
 
+    // Check for updates
+    let http = reqwest::Client::new();
+    match update::check_for_update(&http, "stable").await {
+        Ok(Some(info)) => {
+            println!();
+            println!("{}", update::format_update_status(&Some(info)));
+        }
+        _ => {}
+    }
+
     Ok(())
 }
 
@@ -806,6 +870,88 @@ async fn cmd_rename(old_path: &str, new_path: &str) -> Result<()> {
         let status = resp.status();
         let text = resp.text().await.unwrap_or_default();
         anyhow::bail!("rename failed ({}): {}", status, text);
+    }
+
+    Ok(())
+}
+
+async fn cmd_key(action: KeyAction) -> Result<()> {
+    let cfg = config::AppConfig::load().map_err(|_| {
+        anyhow::anyhow!("not initialized. Run 'obsync init'")
+    })?;
+
+    let mut auth_state = auth::AuthState::load_from_keyring(
+        &cfg.server_url,
+        &cfg.username,
+        &cfg.device_id,
+    )?
+    .ok_or_else(|| anyhow::anyhow!("not logged in. Run 'obsync login' first"))?;
+
+    let client = reqwest::Client::new();
+    auth::ensure_valid_token(&client, &mut auth_state).await?;
+
+    match action {
+        KeyAction::Generate { ttl, max_uses } => {
+            synckey::cmd_key_generate(&cfg.server_url, &auth_state.access_token, ttl, max_uses).await
+        }
+        KeyAction::List => {
+            synckey::cmd_key_list(&cfg.server_url, &auth_state.access_token).await
+        }
+        KeyAction::Revoke { key_id } => {
+            synckey::cmd_key_revoke(&cfg.server_url, &auth_state.access_token, &key_id).await
+        }
+    }
+}
+
+async fn cmd_pair(key: &str, name: Option<&str>) -> Result<()> {
+    let cfg = config::AppConfig::load().map_err(|_| {
+        anyhow::anyhow!("not initialized. Run 'obsync init' first")
+    })?;
+    synckey::cmd_pair(&cfg.server_url, key, name).await
+}
+
+async fn cmd_update(rollback: bool, channel: &str) -> Result<()> {
+    let client = reqwest::Client::new();
+
+    if rollback {
+        update::perform_rollback().await?;
+        return Ok(());
+    }
+
+    let info = update::check_for_update(&client, channel).await?;
+
+    match info {
+        Some(info) => {
+            update::perform_update(&client, &info, channel).await?;
+        }
+        None => {
+            println!("Already up to date (v{})", update::CLIENT_VERSION);
+        }
+    }
+
+    Ok(())
+}
+
+fn cmd_completion(shell: &str) -> Result<()> {
+    use clap::CommandFactory;
+    let mut cmd = Cli::command();
+
+    match shell {
+        "bash" => {
+            clap_complete::generate(clap_complete::Shell::Bash, &mut cmd, "obsync", &mut std::io::stdout());
+        }
+        "zsh" => {
+            clap_complete::generate(clap_complete::Shell::Zsh, &mut cmd, "obsync", &mut std::io::stdout());
+        }
+        "fish" => {
+            clap_complete::generate(clap_complete::Shell::Fish, &mut cmd, "obsync", &mut std::io::stdout());
+        }
+        "powershell" | "pwsh" => {
+            clap_complete::generate(clap_complete::Shell::PowerShell, &mut cmd, "obsync", &mut std::io::stdout());
+        }
+        _ => {
+            anyhow::bail!("unsupported shell: {}. Supported: bash, zsh, fish, powershell", shell);
+        }
     }
 
     Ok(())

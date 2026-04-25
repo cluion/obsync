@@ -20,6 +20,7 @@ pub struct FileWatcher {
     vault_path: PathBuf,
     sync_obsidian_config: bool,
     ignore_patterns: Vec<String>,
+    obsidian_exclude: Vec<String>,
     max_file_size: u64,
     tx: mpsc::Sender<FileEvent>,
     pending: Arc<Mutex<HashMap<String, PendingEvent>>>,
@@ -29,6 +30,7 @@ struct PendingEvent {
     event_type: FileEventType,
     hash: Option<String>,
     last_seen: Instant,
+    is_obsidian_config: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -43,6 +45,7 @@ impl FileWatcher {
         vault_path: PathBuf,
         sync_obsidian_config: bool,
         ignore_patterns: Vec<String>,
+        obsidian_exclude: Vec<String>,
         max_file_size: u64,
     ) -> (Self, mpsc::Receiver<FileEvent>) {
         let (tx, rx) = mpsc::channel(1000);
@@ -50,6 +53,7 @@ impl FileWatcher {
             vault_path,
             sync_obsidian_config,
             ignore_patterns,
+            obsidian_exclude,
             max_file_size,
             tx,
             pending: Arc::new(Mutex::new(HashMap::new())),
@@ -61,6 +65,7 @@ impl FileWatcher {
         let vault_path = self.vault_path.clone();
         let pending = self.pending.clone();
         let ignore_patterns = self.ignore_patterns.clone();
+        let obsidian_exclude = self.obsidian_exclude.clone();
         let sync_obsidian_config = self.sync_obsidian_config;
         let max_file_size = self.max_file_size;
 
@@ -84,7 +89,7 @@ impl FileWatcher {
                         Err(_) => continue,
                     };
 
-                    if should_ignore(&rel, &ignore_patterns, sync_obsidian_config) {
+                    if should_ignore(&rel, &ignore_patterns, &obsidian_exclude, sync_obsidian_config) {
                         continue;
                     }
 
@@ -119,6 +124,7 @@ impl FileWatcher {
                             event_type: ft,
                             hash,
                             last_seen: Instant::now(),
+                            is_obsidian_config: rel.starts_with(".obsidian/"),
                         },
                     );
                 }
@@ -144,7 +150,12 @@ impl FileWatcher {
             {
                 let mut map = pending.lock().unwrap();
                 for (path, pending_ev) in map.iter() {
-                    if now.duration_since(pending_ev.last_seen) > Duration::from_secs(2) {
+                    let debounce = if pending_ev.is_obsidian_config {
+                        Duration::from_secs(30)
+                    } else {
+                        Duration::from_secs(2)
+                    };
+                    if now.duration_since(pending_ev.last_seen) > debounce {
                         to_remove.push(path.clone());
                     }
                 }
@@ -200,9 +211,18 @@ impl FileWatcher {
     }
 }
 
-fn should_ignore(rel_path: &str, patterns: &[String], sync_obsidian_config: bool) -> bool {
-    if rel_path.starts_with(".obsidian/") && !sync_obsidian_config {
-        return true;
+fn should_ignore(rel_path: &str, patterns: &[String], obsidian_exclude: &[String], sync_obsidian_config: bool) -> bool {
+    if rel_path.starts_with(".obsidian/") {
+        if !sync_obsidian_config {
+            return true;
+        }
+        // Check obsidian-specific exclusions
+        let obsidian_file = rel_path.strip_prefix(".obsidian/").unwrap_or(rel_path);
+        for excl in obsidian_exclude {
+            if obsidian_file == excl || glob_match::glob_match(excl, obsidian_file) {
+                return true;
+            }
+        }
     }
 
     let name = Path::new(rel_path)

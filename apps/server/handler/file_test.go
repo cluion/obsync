@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/obsync/server/storage"
 	"github.com/obsync/server/store"
 )
 
@@ -29,7 +30,7 @@ func setupFileHandler(t *testing.T) (*FileHandler, string) {
 	dataDir := filepath.Join(dir, "data")
 	os.MkdirAll(dataDir, 0755)
 
-	return NewFileHandler(s, dataDir, nil), dataDir
+	return NewFileHandler(s, storage.NewDiskStorage(dataDir), dataDir, nil), dataDir
 }
 
 func fileHash(content []byte) string {
