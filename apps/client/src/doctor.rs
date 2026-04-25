@@ -205,10 +205,9 @@ async fn check_connectivity(server_url: &str) -> Result<u64> {
 }
 
 async fn check_auth(cfg: &AppConfig) -> Result<()> {
-    let auth_state = crate::auth::AuthState::load_from_keyring(
+    let auth_state = crate::auth::AuthState::load(
         &cfg.server_url,
         &cfg.username,
-        &cfg.device_id,
     )?
     .ok_or_else(|| anyhow::anyhow!("not logged in"))?;
 

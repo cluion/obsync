@@ -401,6 +401,42 @@ pub async fn upload_single(
     result
 }
 
+pub async fn rename_remote(
+    client: &reqwest::Client,
+    auth: &crate::auth::AuthState,
+    vault_id: &str,
+    old_path: &str,
+    new_path: &str,
+    expected_rev: i64,
+) -> Result<i64> {
+    let url = format!(
+        "{}/api/vault/{}/rename",
+        auth.server_url.trim_end_matches('/'), vault_id
+    );
+
+    let body = serde_json::json!({
+        "old_path": old_path,
+        "new_path": new_path,
+        "expected_rev": expected_rev,
+    });
+
+    let resp = client
+        .post(&url)
+        .header("Authorization", format!("Bearer {}", auth.access_token))
+        .header("X-Device-ID", &auth.device_id)
+        .json(&body)
+        .send()
+        .await?;
+
+    if !resp.status().is_success() {
+        anyhow::bail!("rename failed: {}", resp.status());
+    }
+
+    let result: serde_json::Value = resp.json().await?;
+    let new_rev = result["rev_counter"].as_i64().unwrap_or(expected_rev + 1);
+    Ok(new_rev)
+}
+
 pub async fn delete_file_remote(
     client: &reqwest::Client,
     auth: &crate::auth::AuthState,

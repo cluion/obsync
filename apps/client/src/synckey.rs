@@ -227,7 +227,7 @@ pub async fn cmd_pair(server_url: &str, sync_key: &str, device_name: Option<&str
         username: String::new(),
     };
 
-    auth_state.save_to_keyring()?;
+    auth_state.save()?;
 
     let cfg_path = crate::config::AppConfig::config_path();
     if cfg_path.exists() {

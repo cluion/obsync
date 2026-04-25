@@ -235,7 +235,7 @@ async fn cmd_login(server: &str, username: &str, password: Option<String>) -> Re
 
     let client = reqwest::Client::new();
     let state = auth::login(&client, server, username, &password, &device_id, &hostname).await?;
-    state.save_to_keyring()?;
+    state.save()?;
 
     let cfg_path = config::AppConfig::config_path();
     if cfg_path.exists() {
@@ -264,7 +264,7 @@ fn cmd_logout() -> Result<()> {
 
     let cfg = config::AppConfig::load().ok();
     if let Some(cfg) = cfg {
-        auth::AuthState::delete_from_keyring(&cfg.server_url, &cfg.username)?;
+        auth::AuthState::delete(&cfg.server_url, &cfg.username)?;
     }
 
     println!("Logged out");
@@ -314,10 +314,9 @@ async fn cmd_daemon(foreground: bool) -> Result<()> {
 
     daemon::cleanup_tmp_dir()?;
 
-    let mut auth_state = auth::AuthState::load_from_keyring(
+    let mut auth_state = auth::AuthState::load(
         &cfg.server_url,
         &cfg.username,
-        &cfg.device_id,
     )?
     .ok_or_else(|| anyhow::anyhow!("not logged in. Run 'obsync login' first"))?;
 
@@ -480,13 +479,47 @@ async fn cmd_daemon(foreground: bool) -> Result<()> {
                                 }
                             }
                             watcher::FileEvent::Rename { from, to } => {
-                                if let Some(entry) = db.get_file(&from).ok().flatten() {
-                                    let _ = sync::delete_file_remote(&http, &auth_read, &vault_id, &from, entry.rev_counter).await;
-                                    let _ = db.mark_deleted(&from);
-                                }
-                                match sync::upload_single(&db, vault_path, &auth_read, &vault_id, &to).await {
-                                    Ok(()) => tracing::info!("file: renamed {} -> {}", from, to),
-                                    Err(e) => tracing::error!("file: rename upload error {}: {}", to, e),
+                                let old_entry = db.get_file(&from).ok().flatten();
+                                let expected_rev = old_entry.as_ref().map(|e| e.rev_counter).unwrap_or(0);
+                                match sync::rename_remote(&http, &auth_read, &vault_id, &from, &to, expected_rev).await {
+                                    Ok(new_rev) => {
+                                        let _ = db.mark_deleted(&from);
+                                        if let Some(entry) = old_entry {
+                                            let full_path = vault_path.join(&to);
+                                            let hash = std::fs::read(&full_path)
+                                                .ok()
+                                                .map(|data| {
+                                                    use sha2::{Digest, Sha256};
+                                                    let mut h = Sha256::new();
+                                                    h.update(&data);
+                                                    hex::encode(h.finalize())
+                                                })
+                                                .unwrap_or_default();
+                                            let _ = db.upsert_file(&db::FileEntry {
+                                                path: to.clone(),
+                                                rev_counter: new_rev,
+                                                hash,
+                                                size: entry.size,
+                                                mtime: entry.mtime,
+                                                local_mtime: entry.local_mtime,
+                                                pending_upload: false,
+                                                deleted: false,
+                                                updated_at: 0,
+                                            });
+                                        }
+                                        tracing::info!("file: renamed {} -> {} (rev={})", from, to, new_rev);
+                                    }
+                                    Err(e) => {
+                                        tracing::warn!("file: server rename failed, falling back to delete+upload: {}", e);
+                                        if expected_rev > 0 {
+                                            let _ = sync::delete_file_remote(&http, &auth_read, &vault_id, &from, expected_rev).await;
+                                            let _ = db.mark_deleted(&from);
+                                        }
+                                        match sync::upload_single(&db, vault_path, &auth_read, &vault_id, &to).await {
+                                            Ok(()) => tracing::info!("file: uploaded {} (rename fallback)", to),
+                                            Err(e2) => tracing::error!("file: rename fallback upload error {}: {}", to, e2),
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -545,10 +578,9 @@ async fn cmd_sync() -> Result<()> {
     let cfg = config::AppConfig::load()?;
     cfg.validate()?;
 
-    let auth_state = auth::AuthState::load_from_keyring(
+    let auth_state = auth::AuthState::load(
         &cfg.server_url,
         &cfg.username,
-        &cfg.device_id,
     )?
     .ok_or_else(|| anyhow::anyhow!("not logged in. Run 'obsync login' first"))?;
 
@@ -608,7 +640,7 @@ async fn cmd_status() -> Result<()> {
         }
     }
 
-    if let Ok(auth_state) = auth::AuthState::load_from_keyring(&cfg.server_url, &cfg.username, &cfg.device_id) {
+    if let Ok(auth_state) = auth::AuthState::load(&cfg.server_url, &cfg.username) {
         if let Some(state) = auth_state {
             if state.is_expired() {
                 println!("Token:           expired");
@@ -804,10 +836,9 @@ async fn cmd_rename(old_path: &str, new_path: &str) -> Result<()> {
     let cfg = config::AppConfig::load()?;
     cfg.validate()?;
 
-    let mut auth_state = auth::AuthState::load_from_keyring(
+    let mut auth_state = auth::AuthState::load(
         &cfg.server_url,
         &cfg.username,
-        &cfg.device_id,
     )?
     .ok_or_else(|| anyhow::anyhow!("not logged in. Run 'obsync login' first"))?;
 
@@ -880,10 +911,9 @@ async fn cmd_key(action: KeyAction) -> Result<()> {
         anyhow::anyhow!("not initialized. Run 'obsync init'")
     })?;
 
-    let mut auth_state = auth::AuthState::load_from_keyring(
+    let mut auth_state = auth::AuthState::load(
         &cfg.server_url,
         &cfg.username,
-        &cfg.device_id,
     )?
     .ok_or_else(|| anyhow::anyhow!("not logged in. Run 'obsync login' first"))?;
 

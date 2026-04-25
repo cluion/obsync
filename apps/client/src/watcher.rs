@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
-use tracing::{warn};
+use tracing::warn;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum FileEvent {
@@ -24,6 +24,7 @@ pub struct FileWatcher {
     max_file_size: u64,
     tx: mpsc::Sender<FileEvent>,
     pending: Arc<Mutex<HashMap<String, PendingEvent>>>,
+    hash_cache: Arc<Mutex<HashMap<String, String>>>,
 }
 
 struct PendingEvent {
@@ -39,6 +40,10 @@ enum FileEventType {
     Modify,
     Remove,
 }
+
+const DEBOUNCE_FAST: Duration = Duration::from_millis(300);
+const DEBOUNCE_OBSIDIAN: Duration = Duration::from_secs(30);
+const CHECK_INTERVAL: Duration = Duration::from_millis(100);
 
 impl FileWatcher {
     pub fn new(
@@ -57,6 +62,7 @@ impl FileWatcher {
             max_file_size,
             tx,
             pending: Arc::new(Mutex::new(HashMap::new())),
+            hash_cache: Arc::new(Mutex::new(HashMap::new())),
         };
         (watcher, rx)
     }
@@ -64,6 +70,7 @@ impl FileWatcher {
     pub fn start(&self) -> Result<RecommendedWatcher> {
         let vault_path = self.vault_path.clone();
         let pending = self.pending.clone();
+        let hash_cache = self.hash_cache.clone();
         let ignore_patterns = self.ignore_patterns.clone();
         let obsidian_exclude = self.obsidian_exclude.clone();
         let sync_obsidian_config = self.sync_obsidian_config;
@@ -78,6 +85,9 @@ impl FileWatcher {
                         return;
                     }
                 };
+
+                // Detect if this is a rename event (macOS kqueue reports mv as ModifyKind::Name)
+                let is_rename_event = matches!(event.kind, EventKind::Modify(notify::event::ModifyKind::Name(_)));
 
                 for path in &event.paths {
                     if path.is_dir() {
@@ -103,8 +113,10 @@ impl FileWatcher {
                         }
                     }
 
+                    // Treat ModifyKind::Name as Remove so hash-based rename detection works
                     let ft = match event.kind {
                         EventKind::Create(_) => FileEventType::Create,
+                        EventKind::Modify(notify::event::ModifyKind::Name(_)) => FileEventType::Remove,
                         EventKind::Modify(_) => FileEventType::Modify,
                         EventKind::Remove(_) => FileEventType::Remove,
                         EventKind::Any | EventKind::Other => continue,
@@ -112,9 +124,13 @@ impl FileWatcher {
                     };
 
                     let hash = if ft != FileEventType::Remove {
-                        compute_file_hash(path).ok()
+                        let h = compute_file_hash(path).ok();
+                        if let Some(ref h_val) = h {
+                            hash_cache.lock().unwrap().insert(rel.clone(), h_val.clone());
+                        }
+                        h
                     } else {
-                        None
+                        hash_cache.lock().unwrap().remove(&rel)
                     };
 
                     let mut map = pending.lock().unwrap();
@@ -141,7 +157,7 @@ impl FileWatcher {
         let tx = self.tx.clone();
 
         loop {
-            tokio::time::sleep(Duration::from_secs(1)).await;
+            tokio::time::sleep(CHECK_INTERVAL).await;
 
             let now = Instant::now();
             let mut to_emit: Vec<FileEvent> = Vec::new();
@@ -151,31 +167,19 @@ impl FileWatcher {
                 let mut map = pending.lock().unwrap();
                 for (path, pending_ev) in map.iter() {
                     let debounce = if pending_ev.is_obsidian_config {
-                        Duration::from_secs(30)
-                    } else {
+                        DEBOUNCE_OBSIDIAN
+                    } else if pending_ev.event_type == FileEventType::Remove {
+                        // Longer debounce for Remove to allow rename pairing
                         Duration::from_secs(2)
+                    } else {
+                        DEBOUNCE_FAST
                     };
                     if now.duration_since(pending_ev.last_seen) > debounce {
                         to_remove.push(path.clone());
                     }
                 }
 
-                for path in &to_remove {
-                    if let Some(ev) = map.remove(path) {
-                        match ev.event_type {
-                            FileEventType::Create => {
-                                to_emit.push(FileEvent::Create(path.clone()));
-                            }
-                            FileEventType::Modify => {
-                                to_emit.push(FileEvent::Modify(path.clone()));
-                            }
-                            FileEventType::Remove => {
-                                to_emit.push(FileEvent::Remove(path.clone()));
-                            }
-                        }
-                    }
-                }
-
+                // Hash-based rename detection: Remove + Create with same hash
                 let removes: Vec<(String, String)> = map
                     .iter()
                     .filter(|(_, v)| v.event_type == FileEventType::Remove)
@@ -197,6 +201,23 @@ impl FileWatcher {
                             });
                             map.remove(rem_path);
                             map.remove(cre_path);
+                            to_remove.retain(|p| p != rem_path && p != cre_path);
+                        }
+                    }
+                }
+
+                for path in &to_remove {
+                    if let Some(ev) = map.remove(path) {
+                        match ev.event_type {
+                            FileEventType::Create => {
+                                to_emit.push(FileEvent::Create(path.clone()));
+                            }
+                            FileEventType::Modify => {
+                                to_emit.push(FileEvent::Modify(path.clone()));
+                            }
+                            FileEventType::Remove => {
+                                to_emit.push(FileEvent::Remove(path.clone()));
+                            }
                         }
                     }
                 }
@@ -216,7 +237,6 @@ fn should_ignore(rel_path: &str, patterns: &[String], obsidian_exclude: &[String
         if !sync_obsidian_config {
             return true;
         }
-        // Check obsidian-specific exclusions
         let obsidian_file = rel_path.strip_prefix(".obsidian/").unwrap_or(rel_path);
         for excl in obsidian_exclude {
             if obsidian_file == excl || glob_match::glob_match(excl, obsidian_file) {

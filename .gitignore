@@ -38,8 +38,14 @@ out/
 
 # Database
 *.db
+*.db-shm
+*.db-wal
 *.sqlite
 *.sqlite3
+
+# Runtime data
+apps/server/data/
+apps/server/config.toml
 
 # Logs
 *.log
@@ -58,3 +64,6 @@ openspec/
 
 # Node (scripts/tools)
 node_modules/
+
+# Dev test scripts
+apps/client/test-rename.sh

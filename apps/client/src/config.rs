@@ -60,12 +60,14 @@ impl Default for VaultConfig {
             vault_id: String::new(),
             ignore_patterns: vec![
                 ".DS_Store".to_string(),
+                ".git/**".to_string(),
+                ".git".to_string(),
                 "*.tmp".to_string(),
                 "*.sync-conflict-*".to_string(),
                 "*.sync-deleted-*".to_string(),
             ],
-            sync_obsidian_config: false,
-            obsidian_policy: ObsidianPolicy::Ignore,
+            sync_obsidian_config: true,
+            obsidian_policy: ObsidianPolicy::Sync,
             obsidian_exclude: vec![
                 "workspace.json".to_string(),
                 "workspace-mobile.json".to_string(),

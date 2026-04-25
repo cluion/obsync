@@ -1,5 +1,6 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -58,34 +59,82 @@ impl AuthState {
         self.expires_at - now < seconds
     }
 
-    pub fn save_to_keyring(&self) -> Result<()> {
-        let entry = keyring::Entry::new(Self::keyring_service(), &self.keyring_username())
-            .context("failed to create keyring entry")?;
+    fn auth_file_path(server_url: &str, username: &str) -> PathBuf {
+        let safe_name = format!("{}-{}.json", username, url_host(server_url).replace(':', "_"));
+        crate::config::AppConfig::config_dir().join("auth").join(safe_name)
+    }
 
+    pub fn save(&self) -> Result<()> {
         let data = serde_json::to_string(self)?;
-        entry.set_password(&data).context("failed to store tokens in keyring")
-    }
 
-    pub fn load_from_keyring(server_url: &str, username: &str, device_id: &str) -> Result<Option<Self>> {
-        let keyring_user = format!("{}@{}", username, url_host(server_url));
-        let entry = keyring::Entry::new(Self::keyring_service(), &keyring_user)
-            .context("failed to create keyring entry")?;
+        // Try keyring first
+        let keyring_ok = (|| -> Result<()> {
+            let entry = keyring::Entry::new(Self::keyring_service(), &self.keyring_username())?;
+            entry.set_password(&data)?;
+            Ok(())
+        })();
 
-        match entry.get_password() {
-            Ok(data) => {
-                let state: AuthState = serde_json::from_str(&data)?;
-                Ok(Some(state))
-            }
-            Err(keyring::Error::NoEntry) => Ok(None),
-            Err(e) => Err(e).context("failed to read from keychain. Is a keyring service available?"),
+        // Always save to file as fallback
+        let path = Self::auth_file_path(&self.server_url, &self.username);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
         }
+        std::fs::write(&path, &data)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+        }
+
+        if keyring_ok.is_err() {
+            eprintln!("warning: keyring save failed, using file-based auth storage");
+        }
+
+        Ok(())
     }
 
-    pub fn delete_from_keyring(server_url: &str, username: &str) -> Result<()> {
+    pub fn load(server_url: &str, username: &str) -> Result<Option<Self>> {
+        // Try keyring first
         let keyring_user = format!("{}@{}", username, url_host(server_url));
-        let entry = keyring::Entry::new(Self::keyring_service(), &keyring_user)
-            .context("failed to create keyring entry")?;
-        entry.delete_credential().context("failed to delete from keyring")
+        let keyring_result = (|| -> Result<Option<Self>> {
+            let entry = keyring::Entry::new(Self::keyring_service(), &keyring_user)?;
+            match entry.get_password() {
+                Ok(data) => {
+                    let state: AuthState = serde_json::from_str(&data)?;
+                    Ok(Some(state))
+                }
+                Err(keyring::Error::NoEntry) => Ok(None),
+                Err(_) => Ok(None),
+            }
+        })();
+
+        if let Ok(Some(state)) = keyring_result {
+            return Ok(Some(state));
+        }
+
+        // Fallback to file
+        let path = Self::auth_file_path(server_url, username);
+        if path.exists() {
+            let data = std::fs::read_to_string(&path)?;
+            let state: AuthState = serde_json::from_str(&data)?;
+            return Ok(Some(state));
+        }
+
+        Ok(None)
+    }
+
+    pub fn delete(server_url: &str, username: &str) -> Result<()> {
+        let keyring_user = format!("{}@{}", username, url_host(server_url));
+        if let Ok(entry) = keyring::Entry::new(Self::keyring_service(), &keyring_user) {
+            let _ = entry.delete_credential();
+        }
+
+        let path = Self::auth_file_path(server_url, username);
+        if path.exists() {
+            std::fs::remove_file(&path)?;
+        }
+
+        Ok(())
     }
 }
 
@@ -174,7 +223,7 @@ pub async fn refresh_token(
         device_id: state.device_id.clone(),
     };
 
-    new_state.save_to_keyring()?;
+    new_state.save()?;
 
     Ok(new_state)
 }
