@@ -54,26 +54,64 @@ impl Scanner {
         Ok(files)
     }
 
+    pub fn scan_mtimes(&self) -> Result<Vec<(String, i64)>> {
+        let entries: Vec<walkdir::DirEntry> = WalkDir::new(&self.vault_path)
+            .follow_links(false)
+            .into_iter()
+            .filter_entry(|e| !self.should_skip_entry(e))
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_type().is_file())
+            .collect();
+
+        let mtimes: Vec<(String, i64)> = entries
+            .iter()
+            .filter_map(|entry| {
+                let relative = entry.path().strip_prefix(&self.vault_path).ok()?;
+                let path_str = relative.to_string_lossy().replace('\\', "/");
+                let metadata = entry.metadata().ok()?;
+                if metadata.len() > self.max_file_size {
+                    return None;
+                }
+                let mtime = metadata
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0);
+                Some((path_str, mtime))
+            })
+            .collect();
+
+        Ok(mtimes)
+    }
+
     fn should_skip_entry(&self, entry: &walkdir::DirEntry) -> bool {
         if entry.file_type().is_symlink() {
             return true;
         }
 
+        let file_name = entry.file_name().to_string_lossy();
+
         if entry.file_type().is_dir() {
-            if self.skip_obsidian && entry.file_name() == ".obsidian" {
+            if self.skip_obsidian && file_name == ".obsidian" {
                 return true;
+            }
+            for pattern in &self.ignore_patterns {
+                let base = pattern.trim_end_matches("/**");
+                if !pattern.contains('/') && file_name == base {
+                    return true;
+                }
             }
             return false;
         }
 
-        let file_name = entry.file_name().to_string_lossy();
         for pattern in &self.ignore_patterns {
             if pattern.starts_with('*') {
                 let suffix = &pattern[1..];
                 if file_name.ends_with(suffix) {
                     return true;
                 }
-            } else if file_name == *pattern {
+            } else if !pattern.contains('/') && file_name == *pattern {
                 return true;
             }
         }

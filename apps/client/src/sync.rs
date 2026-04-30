@@ -35,15 +35,24 @@ pub async fn run_sync(
     vault_path: &Path,
     auth: &crate::auth::AuthState,
     vault_id: &str,
+    ignore_patterns: &[String],
+    sync_obsidian_config: bool,
 ) -> Result<SyncResult> {
     let client = reqwest::Client::new();
 
-    let scanner = scanner::Scanner::new(vault_path);
+    let mut scanner = scanner::Scanner::new(vault_path);
+    scanner.ignore_patterns = ignore_patterns.to_vec();
+    scanner.skip_obsidian = !sync_obsidian_config;
     let scanned = scanner.scan()?;
 
     let server_files = fetch_server_metadata(&client, &auth.server_url, vault_id, &auth.access_token).await?;
 
-    let plan = build_sync_plan(db, &scanned, &server_files);
+    let filtered_server: Vec<ServerFileMeta> = server_files
+        .into_iter()
+        .filter(|f| !should_ignore_path(&f.path, ignore_patterns, sync_obsidian_config))
+        .collect();
+
+    let plan = build_sync_plan(db, &scanned, &filtered_server);
 
     for file in &plan.to_skip {
         let _ = db.upsert_file(&FileEntry {
@@ -195,7 +204,11 @@ pub async fn upload_file_with_conflict(
         .with_context(|| format!("failed to read {}", file.path))?;
 
     let local = db.get_file(&file.path).ok().flatten();
-    let expected_rev = local.as_ref().map(|l| l.rev_counter).unwrap_or(0);
+    let expected_rev = match &local {
+        Some(entry) if !entry.deleted => entry.rev_counter,
+        Some(entry) => entry.rev_counter + 1, // soft-deleted: server rev is +1
+        _ => 0,
+    };
 
     let url = format!(
         "{}/api/vault/{}/files/{}",
@@ -278,7 +291,13 @@ async fn handle_upload_conflict(
             size: 0,
             mtime: 0,
         };
-        download_file(db, vault_path, client, auth, vault_id, &server_meta).await
+        match download_file(db, vault_path, client, auth, vault_id, &server_meta).await {
+            Ok(()) => Ok(()),
+            Err(_) => {
+                tracing::warn!("conflict: server version not found, force uploading local");
+                force_upload(db, vault_path, client, auth, vault_id, file).await
+            }
+        }
     }
 }
 
@@ -575,6 +594,13 @@ async fn force_upload(
     let full_path = vault_path.join(&file.path);
     let content = fs::read(&full_path)?;
 
+    let local = db.get_file(&file.path).ok().flatten();
+    let expected_rev = match &local {
+        Some(entry) if !entry.deleted => entry.rev_counter,
+        Some(entry) => entry.rev_counter + 1,
+        _ => 0,
+    };
+
     let url = format!(
         "{}/api/vault/{}/files/{}",
         auth.server_url.trim_end_matches('/'), vault_id, file.path
@@ -583,6 +609,7 @@ async fn force_upload(
     let resp = client
         .put(&url)
         .header("Authorization", format!("Bearer {}", auth.access_token))
+        .header("X-Expected-Rev-Counter", expected_rev.to_string())
         .header("X-File-Hash", &file.hash)
         .header("X-File-Mtime", file.mtime.to_string())
         .body(content)
@@ -612,4 +639,100 @@ async fn force_upload(
     } else {
         anyhow::bail!("force upload failed: {}", resp.status())
     }
+}
+
+pub async fn quick_local_sync(
+    db: &LocalDb,
+    vault_path: &Path,
+    auth: &crate::auth::AuthState,
+    vault_id: &str,
+    ignore_patterns: &[String],
+    sync_obsidian_config: bool,
+) -> Result<usize> {
+    let mut scanner = scanner::Scanner::new(vault_path);
+    scanner.ignore_patterns = ignore_patterns.to_vec();
+    scanner.skip_obsidian = !sync_obsidian_config;
+
+    let mtimes = scanner.scan_mtimes()?;
+    let mut to_check: Vec<String> = Vec::new();
+
+    for (path, mtime) in &mtimes {
+        let local = db.get_file(path).ok().flatten();
+        let needs_check = match &local {
+            None => true,
+            Some(entry) if entry.deleted => true,
+            Some(entry) => entry.local_mtime != *mtime,
+        };
+        if needs_check {
+            to_check.push(path.clone());
+        }
+    }
+
+    if to_check.is_empty() {
+        return Ok(0);
+    }
+
+    let mut uploaded = 0;
+    let client = reqwest::Client::new();
+
+    for path in &to_check {
+        let full_path = vault_path.join(path);
+        let content = match std::fs::read(&full_path) {
+            Ok(c) => c,
+            Err(_) => continue,
+        };
+        let hash = scanner::compute_hash(&content);
+        let meta = match std::fs::metadata(&full_path) {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+
+        let file = scanner::ScannedFile {
+            path: path.clone(),
+            hash,
+            size: meta.len(),
+            mtime,
+        };
+
+        match upload_file_with_conflict(db, vault_path, &client, auth, vault_id, &file).await {
+            Ok(()) => uploaded += 1,
+            Err(e) => tracing::error!("quick sync error {}: {}", file.path, e),
+        }
+    }
+
+    Ok(uploaded)
+}
+
+fn should_ignore_path(path: &str, patterns: &[String], sync_obsidian_config: bool) -> bool {
+    if path.starts_with(".obsidian/") && !sync_obsidian_config {
+        return true;
+    }
+    let file_name = std::path::Path::new(path)
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+    for pattern in patterns {
+        if pattern.contains('/') {
+            continue;
+        }
+        if pattern.starts_with('*') {
+            let suffix = &pattern[1..];
+            if file_name.ends_with(suffix) {
+                return true;
+            }
+        } else if file_name == *pattern {
+            return true;
+        }
+        let base = pattern.trim_end_matches("/**");
+        if path.starts_with(&format!("{}/", base)) || path == base {
+            return true;
+        }
+    }
+    false
 }

@@ -18,6 +18,8 @@ pub async fn run_catchup(
     vault_path: &Path,
     auth: &AuthState,
     vault_id: &str,
+    ignore_patterns: &[String],
+    sync_obsidian_config: bool,
 ) -> Result<CatchupResult> {
     let mut result = CatchupResult::default();
 
@@ -38,7 +40,7 @@ pub async fn run_catchup(
         }
     }
 
-    full_metadata_sync(db, vault_path, auth, vault_id, &mut result).await?;
+    full_metadata_sync(db, vault_path, auth, vault_id, ignore_patterns, sync_obsidian_config, &mut result).await?;
     Ok(result)
 }
 
@@ -178,10 +180,12 @@ async fn full_metadata_sync(
     vault_path: &Path,
     auth: &AuthState,
     vault_id: &str,
+    ignore_patterns: &[String],
+    sync_obsidian_config: bool,
     result: &mut CatchupResult,
 ) -> Result<()> {
     tracing::info!("catchup: running full metadata sync");
-    let sync_result = sync::run_sync(db, vault_path, auth, vault_id).await?;
+    let sync_result = sync::run_sync(db, vault_path, auth, vault_id, ignore_patterns, sync_obsidian_config).await?;
     result.downloaded += sync_result.downloaded;
     result.uploaded += sync_result.uploaded;
     result.skipped += sync_result.skipped;

@@ -330,7 +330,7 @@ async fn cmd_daemon(foreground: bool) -> Result<()> {
 
     // Initial catchup sync before starting watchers
     tracing::info!("running initial sync...");
-    match catchup::run_catchup(&db, vault_path, &auth_state, &vault.vault_id).await {
+    match catchup::run_catchup(&db, vault_path, &auth_state, &vault.vault_id, &vault.ignore_patterns, vault.sync_obsidian_config).await {
         Ok(result) => {
             tracing::info!(
                 "initial sync: {} downloaded, {} uploaded, {} deleted, {} errors",
@@ -380,12 +380,43 @@ async fn cmd_daemon(foreground: bool) -> Result<()> {
 
     // Main event loop — process file and WS events concurrently
     let http = reqwest::Client::new();
+    let mut token_refresh = tokio::time::interval(std::time::Duration::from_secs(300));
+    let mut quick_sync = tokio::time::interval(std::time::Duration::from_secs(5));
+    let mut full_sync = tokio::time::interval(std::time::Duration::from_secs(300));
 
     loop {
         tokio::select! {
             _ = signal::ctrl_c() => {
                 tracing::info!("received shutdown signal");
                 break;
+            }
+            _ = token_refresh.tick() => {
+                let mut auth_write = auth.write().await;
+                if auth_write.is_expired() || auth_write.expires_within(600) {
+                    match auth::ensure_valid_token(&http, &mut auth_write).await {
+                        Ok(()) => tracing::info!("token refreshed"),
+                        Err(e) => tracing::error!("token refresh failed: {}", e),
+                    }
+                }
+            }
+            _ = quick_sync.tick() => {
+                let auth_read = auth.read().await;
+                match sync::quick_local_sync(&db, vault_path, &auth_read, &vault_id, &vault.ignore_patterns, vault.sync_obsidian_config).await {
+                    Ok(n) if n > 0 => tracing::info!("quick sync: {} files uploaded", n),
+                    Ok(_) => {}
+                    Err(e) => tracing::error!("quick sync error: {}", e),
+                }
+            }
+            _ = full_sync.tick() => {
+                let auth_read = auth.read().await;
+                match sync::run_sync(&db, vault_path, &auth_read, &vault_id, &vault.ignore_patterns, vault.sync_obsidian_config).await {
+                    Ok(result) => {
+                        if result.uploaded > 0 || result.downloaded > 0 {
+                            tracing::info!("full sync: {} uploaded, {} downloaded", result.uploaded, result.downloaded);
+                        }
+                    }
+                    Err(e) => tracing::error!("full sync error: {}", e),
+                }
             }
             event = ws_rx.recv() => {
                 match event {
@@ -466,7 +497,26 @@ async fn cmd_daemon(foreground: bool) -> Result<()> {
                             watcher::FileEvent::Create(path) | watcher::FileEvent::Modify(path) => {
                                 match sync::upload_single(&db, vault_path, &auth_read, &vault_id, &path).await {
                                     Ok(()) => tracing::info!("file: uploaded {}", path),
-                                    Err(e) => tracing::error!("file: upload error {}: {}", path, e),
+                                    Err(e) => {
+                                        let msg = format!("{}", &e);
+                                        if msg.contains("401") {
+                                            tracing::warn!("got 401, refreshing token for upload {}", path);
+                                            drop(auth_read);
+                                            {
+                                                let mut auth_write = auth.write().await;
+                                                if auth::ensure_valid_token(&http, &mut auth_write).await.is_ok() {
+                                                    tracing::info!("token refreshed");
+                                                }
+                                            }
+                                            let auth_read = auth.read().await;
+                                                match sync::upload_single(&db, vault_path, &auth_read, &vault_id, &path).await {
+                                                    Ok(()) => tracing::info!("file: uploaded {} (retry)", path),
+                                                    Err(e) => tracing::error!("file: upload error {}: {}", path, e),
+                                                }
+                                        } else {
+                                            tracing::error!("file: upload error {}: {}", path, e);
+                                        }
+                                    }
                                 }
                             }
                             watcher::FileEvent::Remove(path) => {
@@ -590,7 +640,7 @@ async fn cmd_sync() -> Result<()> {
     let vault = cfg.active_vault().unwrap();
     let vault_path = Path::new(&vault.vault_path);
 
-    let result = sync::run_sync(&db, vault_path, &auth_state, &vault.vault_id).await?;
+    let result = sync::run_sync(&db, vault_path, &auth_state, &vault.vault_id, &vault.ignore_patterns, vault.sync_obsidian_config).await?;
 
     println!(
         "Sync complete: {} uploaded, {} downloaded, {} up to date, {} errors, {} conflicts",
