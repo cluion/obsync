@@ -7,6 +7,7 @@ obsync keeps your Obsidian vault in sync across multiple devices using your own 
 ## Features
 
 - Real-time sync via WebSocket with automatic reconnection
+- Optional end-to-end encryption (AES-256-GCM) -- the server stores only ciphertext
 - Conflict detection with local backup files
 - File rename support coordinated between devices
 - JWT authentication with device management
@@ -126,6 +127,25 @@ Terminate TLS with a reverse proxy. A ready-to-adapt nginx config — including
 WebSocket upgrade handling and rate limiting for auth endpoints — is provided at
 [`deploy/nginx.conf`](deploy/nginx.conf). For containerized deploys see
 [`deploy/docker-compose.yml`](deploy/docker-compose.yml).
+
+## End-to-End Encryption (optional)
+
+obsync can encrypt file contents with AES-256-GCM before they leave your device,
+so the server only ever stores ciphertext. Set it up on a fresh vault:
+
+```bash
+obsync e2ee setup     # generates a master key, prints a 24-word recovery phrase
+obsync e2ee status    # show E2EE state for the active vault
+obsync e2ee export    # re-display the recovery phrase
+obsync e2ee import    # on another device: paste the phrase to share the key
+```
+
+The master key is stored in your OS keyring and never written to disk in
+plaintext. **Write down the recovery phrase** — it is the only way to decrypt
+your vault if you lose all devices. File paths, sizes, and timestamps remain
+visible to the server (needed for sync); only contents are encrypted. Enable
+E2EE before populating a vault — re-encrypting an already-synced vault is not
+yet automated.
 
 ## Troubleshooting
 
