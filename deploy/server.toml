@@ -13,3 +13,15 @@ min_supported_api_version = 1
 
 [auth]
 jwt_secret = ""
+
+[rate_limit]
+# In-process rate limiting for auth endpoints (login, refresh, sync-key pairing).
+# Defends against credential brute-forcing even without a reverse proxy.
+enabled = true
+auth_requests_per_minute = 10
+auth_burst = 5
+# When behind a reverse proxy, list the proxy's address(es) here so the real
+# client IP is read from X-Real-IP / X-Forwarded-For. Leave empty if the server
+# is exposed directly — otherwise clients could spoof headers to evade limits.
+# Example for a local nginx: trusted_proxies = ["127.0.0.1/32", "::1/128"]
+trusted_proxies = []

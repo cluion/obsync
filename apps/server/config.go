@@ -8,14 +8,28 @@ import (
 )
 
 type Config struct {
-	Server       ServerConfig        `toml:"server"`
-	Storage      StorageConfig       `toml:"storage"`
+	Server        ServerConfig        `toml:"server"`
+	Storage       StorageConfig       `toml:"storage"`
 	Compatibility CompatibilityConfig `toml:"compatibility"`
-	Auth         AuthConfig          `toml:"auth"`
+	Auth          AuthConfig          `toml:"auth"`
+	RateLimit     RateLimitConfig     `toml:"rate_limit"`
 }
 
 type AuthConfig struct {
 	JWTSecret string `toml:"jwt_secret"`
+}
+
+// RateLimitConfig controls in-process rate limiting for sensitive auth
+// endpoints (login, refresh, sync-key pairing).
+type RateLimitConfig struct {
+	Enabled               bool `toml:"enabled"`
+	AuthRequestsPerMinute int  `toml:"auth_requests_per_minute"`
+	AuthBurst             int  `toml:"auth_burst"`
+	// TrustedProxies lists reverse-proxy networks (CIDR or bare IP) whose
+	// X-Real-IP / X-Forwarded-For headers may be trusted for client
+	// identification. Leave empty when the server is exposed directly; only
+	// add your proxy here, or clients could spoof headers to evade limits.
+	TrustedProxies []string `toml:"trusted_proxies"`
 }
 
 type ServerConfig struct {
@@ -23,11 +37,11 @@ type ServerConfig struct {
 }
 
 type StorageConfig struct {
-	Backend  string       `toml:"backend"`
-	DataDir  string       `toml:"data_dir"`
-	DBPath   string       `toml:"db_path"`
-	MinFreeMB int         `toml:"min_free_mb"`
-	S3       S3ConfigToml `toml:"s3"`
+	Backend   string       `toml:"backend"`
+	DataDir   string       `toml:"data_dir"`
+	DBPath    string       `toml:"db_path"`
+	MinFreeMB int          `toml:"min_free_mb"`
+	S3        S3ConfigToml `toml:"s3"`
 }
 
 type S3ConfigToml struct {
@@ -41,9 +55,9 @@ type S3ConfigToml struct {
 }
 
 type CompatibilityConfig struct {
-	MinClientVersion        string `toml:"min_client_version"`
-	APIVersion              int    `toml:"api_version"`
-	MinSupportedAPIVersion  int    `toml:"min_supported_api_version"`
+	MinClientVersion       string `toml:"min_client_version"`
+	APIVersion             int    `toml:"api_version"`
+	MinSupportedAPIVersion int    `toml:"min_supported_api_version"`
 }
 
 func DefaultConfig() *Config {
@@ -60,6 +74,11 @@ func DefaultConfig() *Config {
 			MinClientVersion:       "0.1.0",
 			APIVersion:             1,
 			MinSupportedAPIVersion: 1,
+		},
+		RateLimit: RateLimitConfig{
+			Enabled:               true,
+			AuthRequestsPerMinute: 10,
+			AuthBurst:             5,
 		},
 	}
 }

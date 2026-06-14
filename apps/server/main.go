@@ -196,9 +196,34 @@ func main() {
 		"/api/sync-keys/pair",
 	})
 
+	var rootHandler http.Handler = protected(mux)
+
+	// Rate limit sensitive auth endpoints to slow credential brute-forcing.
+	// Applied outermost so abusive requests are rejected before auth work.
+	if cfg.RateLimit.Enabled {
+		trustedProxies, err := middleware.ParseTrustedProxies(cfg.RateLimit.TrustedProxies)
+		if err != nil {
+			slog.Error("invalid rate_limit.trusted_proxies", "error", err)
+			os.Exit(1)
+		}
+		limiter := middleware.NewRateLimiter(
+			float64(cfg.RateLimit.AuthRequestsPerMinute),
+			cfg.RateLimit.AuthBurst,
+		)
+		rootHandler = middleware.RateLimitMiddleware(limiter, []string{
+			"/api/auth/login",
+			"/api/auth/refresh",
+			"/api/sync-keys/pair",
+		}, trustedProxies)(rootHandler)
+		slog.Info("rate limiting enabled for auth endpoints",
+			"requests_per_minute", cfg.RateLimit.AuthRequestsPerMinute,
+			"burst", cfg.RateLimit.AuthBurst,
+			"trusted_proxies", len(trustedProxies))
+	}
+
 	srv := &http.Server{
 		Addr:    cfg.Server.Listen,
-		Handler: protected(mux),
+		Handler: rootHandler,
 	}
 
 	slog.Info("server listening", "addr", cfg.Server.Listen)
