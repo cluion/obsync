@@ -22,7 +22,12 @@
 //! `path`, so the server cannot move a blob to a different path undetected.
 //!
 //! Note: rollback protection (binding to the revision counter) is intentionally
-//! out of scope here; the threat model treats the server as honest-but-curious.
+//! out of scope. GCM + the path AAD detect a wrong key, any ciphertext/tag
+//! modification, and cross-path blob swaps — but NOT a rollback: an attacker
+//! who can write to server storage can serve an older genuine ciphertext for
+//! the same path, and the client will decrypt and accept it. Defending against
+//! rollback would require binding the revision counter (or a Merkle root) into
+//! the AAD. This is acceptable under the honest-but-curious threat model.
 
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Key, Nonce};
@@ -31,7 +36,7 @@ use hkdf::Hkdf;
 use rand::rngs::OsRng;
 use rand::RngCore;
 use sha2::Sha256;
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 /// Blob format version. Bump when the layout or cipher changes.
 const BLOB_VERSION: u8 = 1;
@@ -77,13 +82,15 @@ impl MasterKey {
 
     /// Encode as a lowercase hex string for opaque storage (e.g. the system
     /// keyring). Not for user display — use [`MasterKey::to_mnemonic`] for that.
-    pub fn to_hex(&self) -> String {
-        hex::encode(self.0)
+    /// The returned string zeroizes its buffer on drop.
+    pub fn to_hex(&self) -> Zeroizing<String> {
+        Zeroizing::new(hex::encode(self.0))
     }
 
     /// Decode a master key from a hex string produced by [`MasterKey::to_hex`].
     pub fn from_hex(s: &str) -> Result<Self> {
-        let bytes = hex::decode(s.trim()).map_err(|e| anyhow!("invalid key hex: {e}"))?;
+        let bytes =
+            Zeroizing::new(hex::decode(s.trim()).map_err(|e| anyhow!("invalid key hex: {e}"))?);
         if bytes.len() != KEY_LEN {
             return Err(anyhow!(
                 "expected {KEY_LEN}-byte key, got {} bytes",
@@ -108,7 +115,7 @@ impl MasterKey {
     pub fn from_mnemonic(phrase: &str) -> Result<Self> {
         let mnemonic = bip39::Mnemonic::parse_normalized(phrase.trim())
             .map_err(|e| anyhow!("invalid recovery phrase: {e}"))?;
-        let entropy = mnemonic.to_entropy();
+        let entropy = Zeroizing::new(mnemonic.to_entropy());
         if entropy.len() != KEY_LEN {
             return Err(anyhow!(
                 "recovery phrase must encode a 256-bit key (got {} bytes); use a 24-word phrase",

@@ -178,6 +178,7 @@ async fn process_events(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn full_metadata_sync(
     db: &LocalDb,
     vault_path: &Path,

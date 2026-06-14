@@ -110,7 +110,7 @@ pub async fn run_sync(
     for file in &plan.to_upload {
         tracing::info!("uploading: {}", file.path);
         db.set_pending_upload(&file.path, true).ok();
-        match upload_file_with_conflict(db, vault_path, &client, &auth, vault_id, file, enc).await {
+        match upload_file_with_conflict(db, vault_path, &client, auth, vault_id, file, enc).await {
             Ok(()) => result.uploaded += 1,
             Err(e) => {
                 tracing::error!("upload error {}: {}", file.path, e);
@@ -122,7 +122,7 @@ pub async fn run_sync(
 
     for file in &plan.to_download {
         tracing::info!("downloading: {}", file.path);
-        match download_file(db, vault_path, &client, &auth, vault_id, file, enc).await {
+        match download_file(db, vault_path, &client, auth, vault_id, file, enc).await {
             Ok(()) => result.downloaded += 1,
             Err(e) => {
                 tracing::error!("download error {}: {}", file.path, e);
@@ -446,6 +446,24 @@ pub async fn download_file(
         fs::create_dir_all(parent)?;
     }
 
+    // Guard against clobbering an unsynced local file: if a file already exists
+    // on disk but we have no baseline for it (e.g. first sync on a new device),
+    // its contents may be local edits the user never synced. Preserve them as a
+    // conflict backup before overwriting.
+    let has_baseline = db.get_file(&server_file.path).ok().flatten().is_some();
+    if !has_baseline && dest_path.exists() {
+        if let Ok(existing) = fs::read(&dest_path) {
+            if existing != plaintext {
+                let _ = conflict::write_conflict_backup(
+                    vault_path,
+                    &server_file.path,
+                    &auth.device_id,
+                    &existing,
+                );
+            }
+        }
+    }
+
     fs::rename(&tmp_path, &dest_path)
         .with_context(|| format!("failed to rename to {}", dest_path.display()))?;
 
@@ -748,7 +766,21 @@ async fn download_content_only(
     if !resp.status().is_success() {
         anyhow::bail!("download failed: {}", resp.status());
     }
+    // Defense-in-depth: verify the transport hash before use, mirroring
+    // download_file. (GCM also authenticates the payload when E2EE is on.)
+    let declared_hash = resp
+        .headers()
+        .get("X-File-Hash")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
     let content = resp.bytes().await?.to_vec();
+    if !declared_hash.is_empty() {
+        let wire_hash = scanner::compute_hash(&content);
+        if wire_hash != declared_hash {
+            anyhow::bail!("hash mismatch: expected {}, got {}", declared_hash, wire_hash);
+        }
+    }
     match enc {
         Some(vk) => vk
             .decrypt(path, &content)
