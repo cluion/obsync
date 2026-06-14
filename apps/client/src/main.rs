@@ -2,9 +2,11 @@ mod auth;
 mod catchup;
 mod config;
 mod conflict;
+mod crypto;
 mod daemon;
 mod db;
 mod doctor;
+mod keystore;
 mod retry;
 mod scanner;
 mod synckey;
@@ -90,6 +92,11 @@ enum Commands {
         #[command(subcommand)]
         action: KeyAction,
     },
+    /// Manage end-to-end encryption (E2EE) for vault contents
+    E2ee {
+        #[command(subcommand)]
+        action: E2eeAction,
+    },
     /// Pair with a server using a Sync Key
     Pair {
         /// Sync Key (starts with osk_)
@@ -134,6 +141,18 @@ enum KeyAction {
     },
 }
 
+#[derive(Subcommand)]
+enum E2eeAction {
+    /// Generate a master key, enable E2EE on the active vault, and print the recovery phrase
+    Setup,
+    /// Show E2EE status for the active vault
+    Status,
+    /// Print the recovery phrase for the current master key
+    Export,
+    /// Import a master key from a recovery phrase (on a new device)
+    Import,
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
@@ -154,6 +173,7 @@ async fn main() -> Result<()> {
         Commands::Doctor { json } => cmd_doctor(json).await,
         Commands::Rename { old_path, new_path } => cmd_rename(&old_path, &new_path).await,
         Commands::Key { action } => cmd_key(action).await,
+        Commands::E2ee { action } => cmd_e2ee(action).await,
         Commands::Pair { key, name } => cmd_pair(&key, name.as_deref()).await,
         Commands::Update { rollback, channel } => cmd_update(rollback, &channel).await,
         Commands::Completion { shell } => cmd_completion(&shell),
@@ -328,9 +348,15 @@ async fn cmd_daemon(foreground: bool) -> Result<()> {
 
     tracing::info!("vault: {}", vault.vault_path);
 
+    // Derive the E2EE vault key once (None when E2EE is disabled).
+    let enc = sync::vault_encryptor(&auth_state, vault)?;
+    if enc.is_some() {
+        tracing::info!("end-to-end encryption enabled for this vault");
+    }
+
     // Initial catchup sync before starting watchers
     tracing::info!("running initial sync...");
-    match catchup::run_catchup(&db, vault_path, &auth_state, &vault.vault_id, &vault.ignore_patterns, vault.sync_obsidian_config).await {
+    match catchup::run_catchup(&db, vault_path, &auth_state, &vault.vault_id, &vault.ignore_patterns, vault.sync_obsidian_config, enc.as_ref()).await {
         Ok(result) => {
             tracing::info!(
                 "initial sync: {} downloaded, {} uploaded, {} deleted, {} errors",
@@ -401,7 +427,7 @@ async fn cmd_daemon(foreground: bool) -> Result<()> {
             }
             _ = quick_sync.tick() => {
                 let auth_read = auth.read().await;
-                match sync::quick_local_sync(&db, vault_path, &auth_read, &vault_id, &vault.ignore_patterns, vault.sync_obsidian_config).await {
+                match sync::quick_local_sync(&db, vault_path, &auth_read, &vault_id, &vault.ignore_patterns, vault.sync_obsidian_config, enc.as_ref()).await {
                     Ok(n) if n > 0 => tracing::info!("quick sync: {} files uploaded", n),
                     Ok(_) => {}
                     Err(e) => tracing::error!("quick sync error: {}", e),
@@ -409,7 +435,7 @@ async fn cmd_daemon(foreground: bool) -> Result<()> {
             }
             _ = full_sync.tick() => {
                 let auth_read = auth.read().await;
-                match sync::run_sync(&db, vault_path, &auth_read, &vault_id, &vault.ignore_patterns, vault.sync_obsidian_config).await {
+                match sync::run_sync(&db, vault_path, &auth_read, &vault_id, &vault.ignore_patterns, vault.sync_obsidian_config, enc.as_ref()).await {
                     Ok(result) => {
                         if result.uploaded > 0 || result.downloaded > 0 {
                             tracing::info!("full sync: {} uploaded, {} downloaded", result.uploaded, result.downloaded);
@@ -431,7 +457,7 @@ async fn cmd_daemon(foreground: bool) -> Result<()> {
                                     size: 0,
                                     mtime: 0,
                                 };
-                                match sync::download_file(&db, vault_path, &http, &auth_read, &vault_id, &meta).await {
+                                match sync::download_file(&db, vault_path, &http, &auth_read, &vault_id, &meta, enc.as_ref()).await {
                                     Ok(()) => tracing::info!("ws: downloaded {}", event.path),
                                     Err(e) => tracing::error!("ws: download error {}: {}", event.path, e),
                                 }
@@ -495,7 +521,7 @@ async fn cmd_daemon(foreground: bool) -> Result<()> {
                         let auth_read = auth.read().await;
                         match event {
                             watcher::FileEvent::Create(path) | watcher::FileEvent::Modify(path) => {
-                                match sync::upload_single(&db, vault_path, &auth_read, &vault_id, &path).await {
+                                match sync::upload_single(&db, vault_path, &auth_read, &vault_id, &path, enc.as_ref()).await {
                                     Ok(()) => tracing::info!("file: uploaded {}", path),
                                     Err(e) => {
                                         let msg = format!("{}", &e);
@@ -509,7 +535,7 @@ async fn cmd_daemon(foreground: bool) -> Result<()> {
                                                 }
                                             }
                                             let auth_read = auth.read().await;
-                                                match sync::upload_single(&db, vault_path, &auth_read, &vault_id, &path).await {
+                                                match sync::upload_single(&db, vault_path, &auth_read, &vault_id, &path, enc.as_ref()).await {
                                                     Ok(()) => tracing::info!("file: uploaded {} (retry)", path),
                                                     Err(e) => tracing::error!("file: upload error {}: {}", path, e),
                                                 }
@@ -565,7 +591,7 @@ async fn cmd_daemon(foreground: bool) -> Result<()> {
                                             let _ = sync::delete_file_remote(&http, &auth_read, &vault_id, &from, expected_rev).await;
                                             let _ = db.mark_deleted(&from);
                                         }
-                                        match sync::upload_single(&db, vault_path, &auth_read, &vault_id, &to).await {
+                                        match sync::upload_single(&db, vault_path, &auth_read, &vault_id, &to, enc.as_ref()).await {
                                             Ok(()) => tracing::info!("file: uploaded {} (rename fallback)", to),
                                             Err(e2) => tracing::error!("file: rename fallback upload error {}: {}", to, e2),
                                         }
@@ -640,7 +666,8 @@ async fn cmd_sync() -> Result<()> {
     let vault = cfg.active_vault().unwrap();
     let vault_path = Path::new(&vault.vault_path);
 
-    let result = sync::run_sync(&db, vault_path, &auth_state, &vault.vault_id, &vault.ignore_patterns, vault.sync_obsidian_config).await?;
+    let enc = sync::vault_encryptor(&auth_state, vault)?;
+    let result = sync::run_sync(&db, vault_path, &auth_state, &vault.vault_id, &vault.ignore_patterns, vault.sync_obsidian_config, enc.as_ref()).await?;
 
     println!(
         "Sync complete: {} uploaded, {} downloaded, {} up to date, {} errors, {} conflicts",
@@ -981,6 +1008,110 @@ async fn cmd_key(action: KeyAction) -> Result<()> {
             synckey::cmd_key_revoke(&cfg.server_url, &auth_state.access_token, &key_id).await
         }
     }
+}
+
+async fn cmd_e2ee(action: E2eeAction) -> Result<()> {
+    let mut cfg = config::AppConfig::load()
+        .map_err(|_| anyhow::anyhow!("not initialized. Run 'obsync init'"))?;
+    if cfg.server_url.is_empty() || cfg.username.is_empty() {
+        anyhow::bail!("run 'obsync init' and 'obsync login' first");
+    }
+
+    match action {
+        E2eeAction::Setup => e2ee_setup(&mut cfg),
+        E2eeAction::Status => e2ee_status(&cfg),
+        E2eeAction::Export => e2ee_export(&cfg),
+        E2eeAction::Import => e2ee_import(&mut cfg),
+    }
+}
+
+fn print_recovery_phrase(phrase: &str) {
+    println!("\n=== RECOVERY PHRASE (write this down, store it securely) ===\n");
+    println!("    {phrase}\n");
+    println!("This 24-word phrase is the ONLY way to decrypt your vault if you lose");
+    println!("access to all your devices. obsync cannot recover it for you.");
+    println!("Anyone with this phrase can read your notes. Do not store it digitally");
+    println!("alongside your vault.\n");
+}
+
+fn enable_e2ee_on_active_vault(cfg: &mut config::AppConfig) -> Result<()> {
+    let vault = cfg
+        .vaults
+        .first_mut()
+        .ok_or_else(|| anyhow::anyhow!("no vault configured; run 'obsync init' first"))?;
+    vault.e2ee = true;
+    cfg.save()?;
+    Ok(())
+}
+
+fn e2ee_setup(cfg: &mut config::AppConfig) -> Result<()> {
+    if keystore::load_master_key(&cfg.server_url, &cfg.username)?.is_some() {
+        anyhow::bail!(
+            "a master key already exists for {}@{}; use 'obsync e2ee export' to view the \
+             recovery phrase, or 'obsync e2ee import' to replace it",
+            cfg.username,
+            cfg.server_url
+        );
+    }
+
+    println!(
+        "Note: enable E2EE on a fresh vault, or before its first sync. Turning it on for a \
+         vault that already has plaintext data on the server is not yet automated (full \
+         re-encryption is planned)."
+    );
+
+    let master = crypto::MasterKey::generate();
+    keystore::save_master_key(&cfg.server_url, &cfg.username, &master)?;
+    enable_e2ee_on_active_vault(cfg)?;
+
+    println!("\nEnd-to-end encryption enabled. File contents will be encrypted before upload.");
+    print_recovery_phrase(&master.to_mnemonic()?);
+    Ok(())
+}
+
+fn e2ee_status(cfg: &config::AppConfig) -> Result<()> {
+    let enabled = cfg.active_vault().map(|v| v.e2ee).unwrap_or(false);
+    let has_key = keystore::load_master_key(&cfg.server_url, &cfg.username)?.is_some();
+
+    println!("E2EE enabled on active vault: {}", if enabled { "yes" } else { "no" });
+    println!("Master key present in keyring: {}", if has_key { "yes" } else { "no" });
+
+    if enabled && !has_key {
+        println!(
+            "\nWarning: E2EE is enabled but no master key is in the keyring. Run \
+             'obsync e2ee import' with your recovery phrase before syncing."
+        );
+    }
+    Ok(())
+}
+
+fn e2ee_export(cfg: &config::AppConfig) -> Result<()> {
+    let master = keystore::load_master_key(&cfg.server_url, &cfg.username)?
+        .ok_or_else(|| anyhow::anyhow!("no master key found; run 'obsync e2ee setup' first"))?;
+    print_recovery_phrase(&master.to_mnemonic()?);
+    Ok(())
+}
+
+fn e2ee_import(cfg: &mut config::AppConfig) -> Result<()> {
+    use std::io::{self, Write};
+
+    if keystore::load_master_key(&cfg.server_url, &cfg.username)?.is_some() {
+        anyhow::bail!(
+            "a master key already exists; remove it from the keyring first if you intend to replace it"
+        );
+    }
+
+    print!("Enter your 24-word recovery phrase: ");
+    io::stdout().flush().ok();
+    let mut phrase = String::new();
+    io::stdin().read_line(&mut phrase)?;
+
+    let master = crypto::MasterKey::from_mnemonic(&phrase)?;
+    keystore::save_master_key(&cfg.server_url, &cfg.username, &master)?;
+    enable_e2ee_on_active_vault(cfg)?;
+
+    println!("Master key imported and E2EE enabled for the active vault.");
+    Ok(())
 }
 
 async fn cmd_pair(key: &str, name: Option<&str>) -> Result<()> {

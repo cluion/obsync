@@ -23,6 +23,11 @@ pub struct VaultConfig {
     pub obsidian_policy: ObsidianPolicy,
     pub obsidian_exclude: Vec<String>,
     pub max_file_size: String,
+    /// When true, file contents are end-to-end encrypted before upload. The
+    /// master key lives in the OS keyring (see [`crate::keystore`]); the server
+    /// only ever stores ciphertext. Defaults to false for existing configs.
+    #[serde(default)]
+    pub e2ee: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
@@ -73,6 +78,7 @@ impl Default for VaultConfig {
                 "workspace-mobile.json".to_string(),
             ],
             max_file_size: "100MB".to_string(),
+            e2ee: false,
         }
     }
 }

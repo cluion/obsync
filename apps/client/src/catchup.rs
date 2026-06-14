@@ -1,4 +1,5 @@
 use crate::auth::AuthState;
+use crate::crypto::VaultKey;
 use crate::db::LocalDb;
 use crate::sync::{self, ServerFileMeta};
 use anyhow::Result;
@@ -20,6 +21,7 @@ pub async fn run_catchup(
     vault_id: &str,
     ignore_patterns: &[String],
     sync_obsidian_config: bool,
+    enc: Option<&VaultKey>,
 ) -> Result<CatchupResult> {
     let mut result = CatchupResult::default();
 
@@ -29,7 +31,7 @@ pub async fn run_catchup(
     match events {
         Ok(events) if !events.is_empty() => {
             tracing::info!("catchup: {} events since seq {}", events.len(), last_seq);
-            process_events(db, vault_path, auth, vault_id, events, &mut result).await?;
+            process_events(db, vault_path, auth, vault_id, events, &mut result, enc).await?;
             return Ok(result);
         }
         Ok(_) => {
@@ -40,7 +42,7 @@ pub async fn run_catchup(
         }
     }
 
-    full_metadata_sync(db, vault_path, auth, vault_id, ignore_patterns, sync_obsidian_config, &mut result).await?;
+    full_metadata_sync(db, vault_path, auth, vault_id, ignore_patterns, sync_obsidian_config, &mut result, enc).await?;
     Ok(result)
 }
 
@@ -89,6 +91,7 @@ async fn process_events(
     vault_id: &str,
     events: Vec<WsEvent>,
     result: &mut CatchupResult,
+    enc: Option<&VaultKey>,
 ) -> Result<()> {
     let client = reqwest::Client::new();
     let mut last_seq: i64 = 0;
@@ -105,7 +108,7 @@ async fn process_events(
                     size: 0,
                     mtime: 0,
                 };
-                match sync::download_file(db, vault_path, &client, auth, vault_id, &meta).await {
+                match sync::download_file(db, vault_path, &client, auth, vault_id, &meta, enc).await {
                     Ok(()) => result.downloaded += 1,
                     Err(e) => {
                         tracing::error!("catchup download error {}: {}", event.path, e);
@@ -183,9 +186,10 @@ async fn full_metadata_sync(
     ignore_patterns: &[String],
     sync_obsidian_config: bool,
     result: &mut CatchupResult,
+    enc: Option<&VaultKey>,
 ) -> Result<()> {
     tracing::info!("catchup: running full metadata sync");
-    let sync_result = sync::run_sync(db, vault_path, auth, vault_id, ignore_patterns, sync_obsidian_config).await?;
+    let sync_result = sync::run_sync(db, vault_path, auth, vault_id, ignore_patterns, sync_obsidian_config, enc).await?;
     result.downloaded += sync_result.downloaded;
     result.uploaded += sync_result.uploaded;
     result.skipped += sync_result.skipped;

@@ -1,9 +1,45 @@
 use crate::conflict;
+use crate::crypto::VaultKey;
 use crate::db::{FileEntry, LocalDb};
 use crate::scanner::{self, ScannedFile};
-use anyhow::{Context, Result};
+use anyhow::{anyhow, Context, Result};
 use std::fs;
 use std::path::Path;
+
+/// Derive the per-vault encryption key for a vault, or `None` if E2EE is
+/// disabled. Returns an error if E2EE is enabled but no master key is present
+/// in the keyring (the user must run `obsync e2ee import`).
+pub fn vault_encryptor(
+    auth: &crate::auth::AuthState,
+    vault: &crate::config::VaultConfig,
+) -> Result<Option<VaultKey>> {
+    if !vault.e2ee {
+        return Ok(None);
+    }
+    let master = crate::keystore::load_master_key(&auth.server_url, &auth.username)?
+        .ok_or_else(|| {
+            anyhow!(
+                "vault '{}' has E2EE enabled but no master key was found in the keyring; \
+                 run `obsync e2ee import` with your recovery phrase",
+                vault.name
+            )
+        })?;
+    Ok(Some(master.vault_key(&vault.vault_id)))
+}
+
+/// Prepare the request body and the hash to declare to the server. With E2EE,
+/// the body is the encrypted blob and the declared hash is the ciphertext hash
+/// (which the server verifies and stores); without it, plaintext passes through.
+fn prepare_upload_body(enc: Option<&VaultKey>, path: &str, plaintext: Vec<u8>, plaintext_hash: &str) -> Result<(Vec<u8>, String)> {
+    match enc {
+        Some(vk) => {
+            let blob = vk.encrypt(path, &plaintext)?;
+            let blob_hash = scanner::compute_hash(&blob);
+            Ok((blob, blob_hash))
+        }
+        None => Ok((plaintext, plaintext_hash.to_string())),
+    }
+}
 
 #[derive(Debug)]
 struct SyncPlan {
@@ -37,6 +73,7 @@ pub async fn run_sync(
     vault_id: &str,
     ignore_patterns: &[String],
     sync_obsidian_config: bool,
+    enc: Option<&VaultKey>,
 ) -> Result<SyncResult> {
     let client = reqwest::Client::new();
 
@@ -52,7 +89,7 @@ pub async fn run_sync(
         .filter(|f| !should_ignore_path(&f.path, ignore_patterns, sync_obsidian_config))
         .collect();
 
-    let plan = build_sync_plan(db, &scanned, &filtered_server);
+    let plan = build_sync_plan(db, &scanned, &filtered_server, enc.is_some());
 
     for file in &plan.to_skip {
         let _ = db.upsert_file(&FileEntry {
@@ -73,7 +110,7 @@ pub async fn run_sync(
     for file in &plan.to_upload {
         tracing::info!("uploading: {}", file.path);
         db.set_pending_upload(&file.path, true).ok();
-        match upload_file_with_conflict(db, vault_path, &client, &auth, vault_id, file).await {
+        match upload_file_with_conflict(db, vault_path, &client, &auth, vault_id, file, enc).await {
             Ok(()) => result.uploaded += 1,
             Err(e) => {
                 tracing::error!("upload error {}: {}", file.path, e);
@@ -85,7 +122,7 @@ pub async fn run_sync(
 
     for file in &plan.to_download {
         tracing::info!("downloading: {}", file.path);
-        match download_file(db, vault_path, &client, &auth, vault_id, file).await {
+        match download_file(db, vault_path, &client, &auth, vault_id, file, enc).await {
             Ok(()) => result.downloaded += 1,
             Err(e) => {
                 tracing::error!("download error {}: {}", file.path, e);
@@ -102,6 +139,7 @@ fn build_sync_plan(
     db: &LocalDb,
     scanned: &[ScannedFile],
     server_files: &[ServerFileMeta],
+    e2ee: bool,
 ) -> SyncPlan {
     let mut to_upload: Vec<ScannedFile> = Vec::new();
     let mut to_download: Vec<ServerFileMeta> = Vec::new();
@@ -116,6 +154,31 @@ fn build_sync_plan(
         match server_map.get(file.path.as_str()) {
             None => {
                 to_upload.push(file.clone());
+            }
+            Some(server) if e2ee => {
+                // Under E2EE the server stores the ciphertext hash, which is not
+                // comparable to the local plaintext hash. Decide using the local
+                // baseline: scanned plaintext hash vs last-synced hash (local
+                // change) and server rev vs baseline rev (remote change).
+                match db.get_file(&file.path).ok().flatten() {
+                    None => {
+                        // No baseline to compare against; treat the server as the
+                        // source of truth and download.
+                        to_download.push((*server).clone());
+                    }
+                    Some(local) => {
+                        let local_changed = file.hash != local.hash;
+                        let remote_changed = server.rev_counter != local.rev_counter;
+                        match (local_changed, remote_changed) {
+                            (false, false) => to_skip.push((file.clone(), server.rev_counter)),
+                            (true, false) => to_upload.push(file.clone()),
+                            (false, true) => to_download.push((*server).clone()),
+                            // Both diverged: upload with the baseline rev; the
+                            // server returns 409 and conflict handling kicks in.
+                            (true, true) => to_upload.push(file.clone()),
+                        }
+                    }
+                }
             }
             Some(server) => {
                 if file.hash == server.hash {
@@ -198,10 +261,12 @@ pub async fn upload_file_with_conflict(
     auth: &crate::auth::AuthState,
     vault_id: &str,
     file: &ScannedFile,
+    enc: Option<&VaultKey>,
 ) -> Result<()> {
     let full_path = vault_path.join(&file.path);
-    let content = fs::read(&full_path)
+    let plaintext = fs::read(&full_path)
         .with_context(|| format!("failed to read {}", file.path))?;
+    let (body, declared_hash) = prepare_upload_body(enc, &file.path, plaintext, &file.hash)?;
 
     let local = db.get_file(&file.path).ok().flatten();
     let expected_rev = match &local {
@@ -219,9 +284,9 @@ pub async fn upload_file_with_conflict(
         .put(&url)
         .header("Authorization", format!("Bearer {}", auth.access_token))
         .header("X-Expected-Rev-Counter", expected_rev.to_string())
-        .header("X-File-Hash", &file.hash)
+        .header("X-File-Hash", &declared_hash)
         .header("X-File-Mtime", file.mtime.to_string())
-        .body(content.clone())
+        .body(body)
         .send()
         .await
         .context("upload request failed")?;
@@ -234,6 +299,8 @@ pub async fn upload_file_with_conflict(
             .and_then(|v| v.parse::<i64>().ok())
             .unwrap_or(0);
 
+        // Baseline always records the plaintext hash so future scans can detect
+        // local changes regardless of whether E2EE is enabled.
         db.upsert_file(&FileEntry {
             path: file.path.clone(),
             rev_counter,
@@ -247,7 +314,7 @@ pub async fn upload_file_with_conflict(
         })?;
         Ok(())
     } else if resp.status().as_u16() == 409 {
-        handle_upload_conflict(db, vault_path, client, auth, vault_id, file).await
+        handle_upload_conflict(db, vault_path, client, auth, vault_id, file, enc).await
     } else {
         anyhow::bail!("upload failed: {} - {}", resp.status(), resp.text().await.unwrap_or_default())
     }
@@ -260,6 +327,7 @@ async fn handle_upload_conflict(
     auth: &crate::auth::AuthState,
     vault_id: &str,
     file: &ScannedFile,
+    enc: Option<&VaultKey>,
 ) -> Result<()> {
     if file.path.starts_with(".obsidian/") {
         // Local-wins strategy for .obsidian files: keep local, backup server version
@@ -271,14 +339,15 @@ async fn handle_upload_conflict(
             mtime: 0,
         };
 
-        // Download server version to a conflict backup (don't replace local)
-        let server_content = download_content_only(client, auth, vault_id, &server_meta.path).await;
+        // Download server version to a conflict backup (don't replace local).
+        // Decrypt it first so the backup is readable plaintext.
+        let server_content = download_content_only(client, auth, vault_id, &server_meta.path, enc).await;
         if let Ok(content) = server_content {
             let _ = conflict::write_conflict_backup(vault_path, &file.path, &auth.device_id, &content);
         }
 
         // Force upload local version (retry without expected_rev)
-        force_upload(db, vault_path, client, auth, vault_id, file).await
+        force_upload(db, vault_path, client, auth, vault_id, file, enc).await
     } else {
         // Standard conflict: server wins, backup local
         let local_content = fs::read(vault_path.join(&file.path))?;
@@ -291,11 +360,11 @@ async fn handle_upload_conflict(
             size: 0,
             mtime: 0,
         };
-        match download_file(db, vault_path, client, auth, vault_id, &server_meta).await {
+        match download_file(db, vault_path, client, auth, vault_id, &server_meta, enc).await {
             Ok(()) => Ok(()),
             Err(_) => {
                 tracing::warn!("conflict: server version not found, force uploading local");
-                force_upload(db, vault_path, client, auth, vault_id, file).await
+                force_upload(db, vault_path, client, auth, vault_id, file, enc).await
             }
         }
     }
@@ -308,6 +377,7 @@ pub async fn download_file(
     auth: &crate::auth::AuthState,
     vault_id: &str,
     server_file: &ServerFileMeta,
+    enc: Option<&VaultKey>,
 ) -> Result<()> {
     let url = format!(
         "{}/api/vault/{}/files/{}",
@@ -339,13 +409,6 @@ pub async fn download_file(
         .unwrap_or(&server_file.hash)
         .to_string();
 
-    let size = resp
-        .headers()
-        .get("X-File-Size")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.parse::<i64>().ok())
-        .unwrap_or(server_file.size);
-
     let mtime = resp
         .headers()
         .get("X-File-Mtime")
@@ -355,16 +418,28 @@ pub async fn download_file(
 
     let content = resp.bytes().await?;
 
-    let actual_hash = scanner::compute_hash(&content);
-    if !hash.is_empty() && actual_hash != hash {
-        anyhow::bail!("hash mismatch: expected {}, got {}", hash, actual_hash);
+    // Verify integrity against the server-declared hash (the hash of the stored
+    // bytes — ciphertext under E2EE, plaintext otherwise).
+    let wire_hash = scanner::compute_hash(&content);
+    if !hash.is_empty() && wire_hash != hash {
+        anyhow::bail!("hash mismatch: expected {}, got {}", hash, wire_hash);
     }
+
+    // Decrypt to plaintext when E2EE is enabled; the GCM tag authenticates it.
+    let plaintext = match enc {
+        Some(vk) => vk
+            .decrypt(&server_file.path, &content)
+            .with_context(|| format!("failed to decrypt {}", server_file.path))?,
+        None => content.to_vec(),
+    };
+    let plaintext_hash = scanner::compute_hash(&plaintext);
+    let plaintext_size = plaintext.len() as i64;
 
     let tmp_dir = crate::config::AppConfig::config_dir().join("tmp");
     fs::create_dir_all(&tmp_dir)?;
 
     let tmp_path = tmp_dir.join(format!("download_{}", server_file.path.replace('/', "_")));
-    fs::write(&tmp_path, &content)?;
+    fs::write(&tmp_path, &plaintext)?;
 
     let dest_path = vault_path.join(&server_file.path);
     if let Some(parent) = dest_path.parent() {
@@ -374,11 +449,12 @@ pub async fn download_file(
     fs::rename(&tmp_path, &dest_path)
         .with_context(|| format!("failed to rename to {}", dest_path.display()))?;
 
+    // Baseline records the plaintext hash/size so scans compare like-for-like.
     db.upsert_file(&FileEntry {
         path: server_file.path.clone(),
         rev_counter,
-        hash: actual_hash,
-        size,
+        hash: plaintext_hash,
+        size: plaintext_size,
         mtime,
         local_mtime: mtime,
         pending_upload: false,
@@ -395,6 +471,7 @@ pub async fn upload_single(
     auth: &crate::auth::AuthState,
     vault_id: &str,
     path: &str,
+    enc: Option<&VaultKey>,
 ) -> Result<()> {
     let full_path = vault_path.join(path);
     let content = fs::read(&full_path)?;
@@ -413,7 +490,7 @@ pub async fn upload_single(
     };
 
     db.set_pending_upload(path, true).ok();
-    let result = upload_file_with_conflict(db, vault_path, &reqwest::Client::new(), auth, vault_id, &scanned).await;
+    let result = upload_file_with_conflict(db, vault_path, &reqwest::Client::new(), auth, vault_id, &scanned, enc).await;
     if result.is_err() {
         db.set_pending_upload(path, false).ok();
     }
@@ -497,13 +574,103 @@ mod tests {
         ServerFileMeta { path: path.to_string(), rev_counter: rev, hash: hash.to_string(), size: 100, mtime: 1000 }
     }
 
+    fn set_baseline(db: &LocalDb, path: &str, hash: &str, rev: i64) {
+        db.upsert_file(&FileEntry {
+            path: path.to_string(),
+            rev_counter: rev,
+            hash: hash.to_string(),
+            size: 100,
+            mtime: 1000,
+            local_mtime: 1000,
+            pending_upload: false,
+            deleted: false,
+            updated_at: 0,
+        })
+        .unwrap();
+    }
+
+    // Under E2EE the server hash is the ciphertext hash (here a stand-in string
+    // that never equals a plaintext hash). The plan must rely on the local
+    // baseline, not on comparing plaintext to server hash.
+
+    #[test]
+    fn test_e2ee_plan_skips_unchanged() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = LocalDb::open(&dir.path().join("test.db")).unwrap();
+        set_baseline(&db, "a.md", "plain1", 3);
+        let scanned = vec![make_scanned("a.md", "plain1")]; // unchanged locally
+        let server = vec![make_server("a.md", "cipherhash", 3)]; // same rev
+        let plan = build_sync_plan(&db, &scanned, &server, true);
+        assert_eq!(plan.to_skip.len(), 1);
+        assert_eq!(plan.to_upload.len(), 0);
+        assert_eq!(plan.to_download.len(), 0);
+    }
+
+    #[test]
+    fn test_e2ee_plan_local_change_uploads() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = LocalDb::open(&dir.path().join("test.db")).unwrap();
+        set_baseline(&db, "a.md", "plain1", 3);
+        let scanned = vec![make_scanned("a.md", "plain2")]; // edited locally
+        let server = vec![make_server("a.md", "cipherhash", 3)]; // same rev
+        let plan = build_sync_plan(&db, &scanned, &server, true);
+        assert_eq!(plan.to_upload.len(), 1);
+        assert_eq!(plan.to_download.len(), 0);
+    }
+
+    #[test]
+    fn test_e2ee_plan_remote_change_downloads() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = LocalDb::open(&dir.path().join("test.db")).unwrap();
+        set_baseline(&db, "a.md", "plain1", 3);
+        let scanned = vec![make_scanned("a.md", "plain1")]; // unchanged locally
+        let server = vec![make_server("a.md", "cipherhash", 4)]; // rev advanced
+        let plan = build_sync_plan(&db, &scanned, &server, true);
+        assert_eq!(plan.to_download.len(), 1);
+        assert_eq!(plan.to_upload.len(), 0);
+    }
+
+    #[test]
+    fn test_e2ee_plan_both_changed_uploads_for_conflict() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = LocalDb::open(&dir.path().join("test.db")).unwrap();
+        set_baseline(&db, "a.md", "plain1", 3);
+        let scanned = vec![make_scanned("a.md", "plain2")]; // edited locally
+        let server = vec![make_server("a.md", "cipherhash", 4)]; // and remotely
+        let plan = build_sync_plan(&db, &scanned, &server, true);
+        // Uploads with baseline rev; server 409 then triggers conflict handling.
+        assert_eq!(plan.to_upload.len(), 1);
+    }
+
+    #[test]
+    fn test_e2ee_plan_no_baseline_downloads() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = LocalDb::open(&dir.path().join("test.db")).unwrap();
+        // No local baseline; cannot compare plaintext to ciphertext hash.
+        let scanned = vec![make_scanned("a.md", "plain1")];
+        let server = vec![make_server("a.md", "cipherhash", 1)];
+        let plan = build_sync_plan(&db, &scanned, &server, true);
+        assert_eq!(plan.to_download.len(), 1);
+        assert_eq!(plan.to_upload.len(), 0);
+    }
+
+    #[test]
+    fn test_e2ee_plan_local_only_uploads() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = LocalDb::open(&dir.path().join("test.db")).unwrap();
+        let scanned = vec![make_scanned("new.md", "plain1")];
+        let server = vec![]; // not on server yet
+        let plan = build_sync_plan(&db, &scanned, &server, true);
+        assert_eq!(plan.to_upload.len(), 1);
+    }
+
     #[test]
     fn test_sync_plan_local_only() {
         let dir = tempfile::TempDir::new().unwrap();
         let db = LocalDb::open(&dir.path().join("test.db")).unwrap();
         let scanned = vec![make_scanned("new.md", "hash1")];
         let server = vec![];
-        let plan = build_sync_plan(&db, &scanned, &server);
+        let plan = build_sync_plan(&db, &scanned, &server, false);
         assert_eq!(plan.to_upload.len(), 1);
         assert_eq!(plan.to_download.len(), 0);
     }
@@ -514,7 +681,7 @@ mod tests {
         let db = LocalDb::open(&dir.path().join("test.db")).unwrap();
         let scanned = vec![];
         let server = vec![make_server("remote.md", "hash1", 1)];
-        let plan = build_sync_plan(&db, &scanned, &server);
+        let plan = build_sync_plan(&db, &scanned, &server, false);
         assert_eq!(plan.to_upload.len(), 0);
         assert_eq!(plan.to_download.len(), 1);
     }
@@ -525,7 +692,7 @@ mod tests {
         let db = LocalDb::open(&dir.path().join("test.db")).unwrap();
         let scanned = vec![make_scanned("file.md", "hash1")];
         let server = vec![make_server("file.md", "hash1", 1)];
-        let plan = build_sync_plan(&db, &scanned, &server);
+        let plan = build_sync_plan(&db, &scanned, &server, false);
         assert_eq!(plan.to_skip.len(), 1);
         assert_eq!(plan.to_upload.len(), 0);
         assert_eq!(plan.to_download.len(), 0);
@@ -539,7 +706,7 @@ mod tests {
         // which equals server rev -> client should upload
         let scanned = vec![make_scanned("file.md", "hash_local")];
         let server = vec![make_server("file.md", "hash_server", 1)];
-        let plan = build_sync_plan(&db, &scanned, &server);
+        let plan = build_sync_plan(&db, &scanned, &server, false);
         assert_eq!(plan.to_upload.len(), 1);
     }
 
@@ -557,7 +724,7 @@ mod tests {
         }).unwrap();
         let scanned = vec![make_scanned("file.md", "hash_local")];
         let server = vec![make_server("file.md", "hash_server", 2)];
-        let plan = build_sync_plan(&db, &scanned, &server);
+        let plan = build_sync_plan(&db, &scanned, &server, false);
         assert_eq!(plan.to_download.len(), 1);
     }
 }
@@ -567,6 +734,7 @@ async fn download_content_only(
     auth: &crate::auth::AuthState,
     vault_id: &str,
     path: &str,
+    enc: Option<&VaultKey>,
 ) -> Result<Vec<u8>> {
     let url = format!(
         "{}/api/vault/{}/files/{}",
@@ -580,7 +748,13 @@ async fn download_content_only(
     if !resp.status().is_success() {
         anyhow::bail!("download failed: {}", resp.status());
     }
-    Ok(resp.bytes().await?.to_vec())
+    let content = resp.bytes().await?.to_vec();
+    match enc {
+        Some(vk) => vk
+            .decrypt(path, &content)
+            .with_context(|| format!("failed to decrypt {}", path)),
+        None => Ok(content),
+    }
 }
 
 async fn force_upload(
@@ -590,9 +764,11 @@ async fn force_upload(
     auth: &crate::auth::AuthState,
     vault_id: &str,
     file: &ScannedFile,
+    enc: Option<&VaultKey>,
 ) -> Result<()> {
     let full_path = vault_path.join(&file.path);
-    let content = fs::read(&full_path)?;
+    let plaintext = fs::read(&full_path)?;
+    let (body, declared_hash) = prepare_upload_body(enc, &file.path, plaintext, &file.hash)?;
 
     let local = db.get_file(&file.path).ok().flatten();
     let expected_rev = match &local {
@@ -610,9 +786,9 @@ async fn force_upload(
         .put(&url)
         .header("Authorization", format!("Bearer {}", auth.access_token))
         .header("X-Expected-Rev-Counter", expected_rev.to_string())
-        .header("X-File-Hash", &file.hash)
+        .header("X-File-Hash", &declared_hash)
         .header("X-File-Mtime", file.mtime.to_string())
-        .body(content)
+        .body(body)
         .send()
         .await?;
 
@@ -648,6 +824,7 @@ pub async fn quick_local_sync(
     vault_id: &str,
     ignore_patterns: &[String],
     sync_obsidian_config: bool,
+    enc: Option<&VaultKey>,
 ) -> Result<usize> {
     let mut scanner = scanner::Scanner::new(vault_path);
     scanner.ignore_patterns = ignore_patterns.to_vec();
@@ -700,7 +877,7 @@ pub async fn quick_local_sync(
             mtime,
         };
 
-        match upload_file_with_conflict(db, vault_path, &client, auth, vault_id, &file).await {
+        match upload_file_with_conflict(db, vault_path, &client, auth, vault_id, &file, enc).await {
             Ok(()) => uploaded += 1,
             Err(e) => tracing::error!("quick sync error {}: {}", file.path, e),
         }
