@@ -81,14 +81,64 @@ make build-server
 # binary at bin/obsync-server
 ```
 
-## Documentation
+## Configuration
 
-- [Development Guide](docs/development.md) -- setting up the dev environment and architecture overview
-- [Server Setup](docs/server-setup.md) -- deploying the server (binary, Docker, TLS, reverse proxy)
-- [Client Setup](docs/client-setup.md) -- installing and configuring the client
-- [Troubleshooting](docs/troubleshooting.md) -- common issues and solutions
-- [API Reference](docs/api.md) -- REST API endpoints
-- [Contributing](CONTRIBUTING.md) -- how to contribute
+The server reads `config.toml` from its working directory. A full example lives
+at [`deploy/server.toml`](deploy/server.toml):
+
+```toml
+[server]
+listen = "0.0.0.0:8080"
+
+[storage]
+backend = "disk"        # "disk" or "s3"
+data_dir = "./data"
+db_path = "obsync.db"
+min_free_mb = 1024
+
+[auth]
+jwt_secret = ""         # leave empty to auto-generate and persist a secret
+
+[rate_limit]
+enabled = true          # throttle auth endpoints against brute-force
+auth_requests_per_minute = 10
+auth_burst = 5
+trusted_proxies = []    # see note below if running behind a reverse proxy
+```
+
+> **Behind a reverse proxy:** set `trusted_proxies` to your proxy's address
+> (e.g. `["127.0.0.1/32", "::1/128"]` for a local nginx). The server only reads
+> the real client IP from `X-Real-IP` / `X-Forwarded-For` when the request
+> arrives from a trusted proxy; otherwise those headers are ignored so clients
+> cannot spoof them to bypass rate limiting.
+
+S3-compatible storage can also be configured via environment variables
+(`OBSYNC_STORAGE_BACKEND=s3`, `OBSYNC_S3_ENDPOINT`, `OBSYNC_S3_BUCKET`,
+`OBSYNC_S3_ACCESS_KEY`, `OBSYNC_S3_SECRET_KEY`, `OBSYNC_S3_REGION`).
+
+On first launch the server prompts you to create an admin account. obsync is
+designed for a **single user syncing across multiple devices**, self-hosted on
+your own server.
+
+### TLS and reverse proxy
+
+Terminate TLS with a reverse proxy. A ready-to-adapt nginx config — including
+WebSocket upgrade handling and rate limiting for auth endpoints — is provided at
+[`deploy/nginx.conf`](deploy/nginx.conf). For containerized deploys see
+[`deploy/docker-compose.yml`](deploy/docker-compose.yml).
+
+## Troubleshooting
+
+```bash
+obsync doctor          # run diagnostic checks (config, connectivity, auth, paths)
+obsync status          # show daemon and sync status
+obsync log --follow    # follow daemon logs
+```
+
+If sync stalls, `obsync doctor` is the fastest first step; it validates the
+server URL, credentials, vault path, and local index. See
+[CONTRIBUTING.md](CONTRIBUTING.md) to report issues, and
+[SECURITY.md](SECURITY.md) for the security policy.
 
 ## Usage
 
