@@ -25,4 +25,7 @@ EXPOSE 8080
 VOLUME /data
 ENV OBSYNC_DATA_DIR=/data
 ENV OBSYNC_LISTEN=0.0.0.0:8080
+# Keep the SQLite metadata DB inside the /data volume so it survives container
+# recreation (otherwise it would land outside the volume and be lost).
+ENV OBSYNC_DB_PATH=/data/obsync.db
 ENTRYPOINT ["obsync-server"]

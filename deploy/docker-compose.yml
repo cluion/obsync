@@ -11,8 +11,13 @@ services:
       - obsync-data:/data
     environment:
       - OBSYNC_DATA_DIR=/data
+      - OBSYNC_DB_PATH=/data/obsync.db
       - OBSYNC_LISTEN=0.0.0.0:8080
       - OBSYNC_JWT_SECRET=${OBSYNC_JWT_SECRET:-}
+      # Admin is created on first start only. Detached containers cannot use the
+      # interactive prompt, so set these in your .env file for the first run.
+      - OBSYNC_ADMIN_USERNAME=${OBSYNC_ADMIN_USERNAME:-}
+      - OBSYNC_ADMIN_PASSWORD=${OBSYNC_ADMIN_PASSWORD:-}
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "wget", "--spider", "-q", "http://localhost:8080/api/health"]

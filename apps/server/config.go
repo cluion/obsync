@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"os"
+	"strconv"
 
 	"github.com/BurntSushi/toml"
 )
@@ -86,12 +87,33 @@ func DefaultConfig() *Config {
 func LoadConfig(path string) (*Config, error) {
 	cfg := DefaultConfig()
 
-	if _, err := os.Stat(path); os.IsNotExist(err) {
-		return cfg, nil
+	// Layer config.toml over the defaults when it exists. When it is absent
+	// (e.g. the Docker image, which ships no config.toml) we still apply the
+	// environment overrides below — so this is not an error.
+	if _, err := os.Stat(path); err == nil {
+		if _, err := toml.DecodeFile(path, cfg); err != nil {
+			return nil, fmt.Errorf("failed to parse config %s: %w", path, err)
+		}
 	}
 
-	if _, err := toml.DecodeFile(path, cfg); err != nil {
-		return nil, fmt.Errorf("failed to parse config %s: %w", path, err)
+	// Apply environment variable overrides for core settings (used by the
+	// Docker image and other automated deployments that have no config.toml).
+	if v := os.Getenv("OBSYNC_LISTEN"); v != "" {
+		cfg.Server.Listen = v
+	}
+	if v := os.Getenv("OBSYNC_DATA_DIR"); v != "" {
+		cfg.Storage.DataDir = v
+	}
+	if v := os.Getenv("OBSYNC_DB_PATH"); v != "" {
+		cfg.Storage.DBPath = v
+	}
+	if v := os.Getenv("OBSYNC_JWT_SECRET"); v != "" {
+		cfg.Auth.JWTSecret = v
+	}
+	if v := os.Getenv("OBSYNC_MIN_FREE_SPACE"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			cfg.Storage.MinFreeMB = n
+		}
 	}
 
 	// Apply environment variable overrides for S3
