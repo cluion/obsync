@@ -15,7 +15,7 @@ obsync keeps your Obsidian vault in sync across multiple devices using your own 
 - Local SQLite index for offline-capable metadata
 - Configurable ignore patterns and file size limits
 - Self-hosted -- your data stays on your server
-- System service integration (launchd on macOS, systemd on Linux)
+- System service integration (launchd on macOS, systemd on Linux, Task Scheduler on Windows)
 - Docker deployment support
 
 ## Quick Start
@@ -37,9 +37,12 @@ obsync start      # start the sync daemon
 
 ### Client
 
-**Binary (macOS / Linux):**
+**Binary (macOS / Linux / Windows):**
 
 Download the latest release from [GitHub Releases](https://github.com/ngame/obsync/releases).
+On Windows, `obsync install` registers a per-user Scheduled Task that starts the
+sync daemon at logon (no administrator rights required); `obsync uninstall`
+removes it.
 
 **Homebrew:**
 

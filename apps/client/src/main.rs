@@ -861,6 +861,25 @@ WantedBy=default.target"#,
             .args(["--user", "start", "obsync.service"])
             .status()?;
         println!("installed systemd user service");
+    } else if cfg!(target_os = "windows") {
+        // Register a per-user Scheduled Task that launches the daemon at logon.
+        // This needs no administrator rights, mirroring the launchd LaunchAgent
+        // and systemd --user services on the other platforms.
+        let task_run = format!("\"{}\" daemon", exe.display());
+        let status = std::process::Command::new("schtasks")
+            .args([
+                "/Create", "/TN", "obsync", "/TR", &task_run, "/SC", "ONLOGON", "/RL", "LIMITED",
+                "/F",
+            ])
+            .status()?;
+        if !status.success() {
+            anyhow::bail!("schtasks failed to create the 'obsync' task");
+        }
+        // Start it immediately as well, so the user need not log out and back in.
+        let _ = std::process::Command::new("schtasks")
+            .args(["/Run", "/TN", "obsync"])
+            .status();
+        println!("installed Windows scheduled task 'obsync' (starts at logon)");
     } else {
         anyhow::bail!("system service install not supported on this platform");
     }
@@ -900,6 +919,18 @@ fn cmd_uninstall() -> Result<()> {
             std::fs::remove_file(&unit_path)?;
         }
         println!("uninstalled systemd user service");
+    } else if cfg!(target_os = "windows") {
+        // Stop a running instance, then remove the scheduled task.
+        let _ = std::process::Command::new("schtasks")
+            .args(["/End", "/TN", "obsync"])
+            .status();
+        let status = std::process::Command::new("schtasks")
+            .args(["/Delete", "/TN", "obsync", "/F"])
+            .status()?;
+        if !status.success() {
+            anyhow::bail!("schtasks failed to delete the 'obsync' task");
+        }
+        println!("uninstalled Windows scheduled task 'obsync'");
     } else {
         anyhow::bail!("system service uninstall not supported on this platform");
     }
