@@ -145,6 +145,8 @@ enum KeyAction {
 enum E2eeAction {
     /// Generate a master key, enable E2EE on the active vault, and print the recovery phrase
     Setup,
+    /// Enable E2EE on a vault that already has plaintext data, re-encrypting all files
+    Migrate,
     /// Show E2EE status for the active vault
     Status,
     /// Print the recovery phrase for the current master key
@@ -1019,6 +1021,7 @@ async fn cmd_e2ee(action: E2eeAction) -> Result<()> {
 
     match action {
         E2eeAction::Setup => e2ee_setup(&mut cfg),
+        E2eeAction::Migrate => e2ee_migrate(&mut cfg).await,
         E2eeAction::Status => e2ee_status(&cfg),
         E2eeAction::Export => e2ee_export(&cfg),
         E2eeAction::Import => e2ee_import(&mut cfg),
@@ -1055,9 +1058,9 @@ fn e2ee_setup(cfg: &mut config::AppConfig) -> Result<()> {
     }
 
     println!(
-        "Note: enable E2EE on a fresh vault, or before its first sync. Turning it on for a \
-         vault that already has plaintext data on the server is not yet automated (full \
-         re-encryption is planned)."
+        "Note: 'setup' is for a fresh vault (no plaintext data on the server yet). If this \
+         vault has already been synced in plaintext, use 'obsync e2ee migrate' instead to \
+         re-encrypt the existing contents."
     );
 
     let master = crypto::MasterKey::generate();
@@ -1066,6 +1069,76 @@ fn e2ee_setup(cfg: &mut config::AppConfig) -> Result<()> {
 
     println!("\nEnd-to-end encryption enabled. File contents will be encrypted before upload.");
     print_recovery_phrase(&master.to_mnemonic()?);
+    Ok(())
+}
+
+async fn e2ee_migrate(cfg: &mut config::AppConfig) -> Result<()> {
+    println!(
+        "This will re-encrypt every file in the active vault and re-upload it as ciphertext, \
+         replacing the plaintext copies on the server.\n\
+         Stop obsync on your OTHER devices first, then enable E2EE there with \
+         'obsync e2ee import' using the same recovery phrase.\n"
+    );
+
+    // Use the existing master key, or generate one on first migration.
+    let master = match keystore::load_master_key(&cfg.server_url, &cfg.username)? {
+        Some(k) => k,
+        None => {
+            let k = crypto::MasterKey::generate();
+            keystore::save_master_key(&cfg.server_url, &cfg.username, &k)?;
+            println!("Generated a new master key.");
+            print_recovery_phrase(&k.to_mnemonic()?);
+            k
+        }
+    };
+
+    let mut auth_state = auth::AuthState::load(&cfg.server_url, &cfg.username)?
+        .ok_or_else(|| anyhow::anyhow!("not logged in. Run 'obsync login' first"))?;
+    let client = reqwest::Client::new();
+    auth::ensure_valid_token(&client, &mut auth_state).await?;
+
+    let db_path = config::AppConfig::config_dir().join("index.db");
+    let db = db::LocalDb::open(&db_path)?;
+
+    let vault = cfg
+        .active_vault()
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("no vault configured; run 'obsync init' first"))?;
+    let vault_path = Path::new(&vault.vault_path);
+
+    // Step 1: reconcile local with server in plaintext so every file is present
+    // locally before we re-encrypt.
+    println!("Reconciling local copy with the server...");
+    sync::run_sync(
+        &db,
+        vault_path,
+        &auth_state,
+        &vault.vault_id,
+        &vault.ignore_patterns,
+        vault.sync_obsidian_config,
+        None,
+    )
+    .await?;
+
+    // Step 2: enable E2EE so subsequent normal syncs encrypt too.
+    enable_e2ee_on_active_vault(cfg)?;
+
+    // Step 3: force re-encrypt and re-upload every file.
+    println!("Encrypting and re-uploading vault contents...");
+    let vault_key = master.vault_key(&vault.vault_id);
+    let count = sync::migrate_vault_to_e2ee(
+        &db,
+        vault_path,
+        &auth_state,
+        &vault.vault_id,
+        &vault_key,
+        &vault.ignore_patterns,
+        vault.sync_obsidian_config,
+    )
+    .await?;
+
+    println!("\nMigration complete: {count} files re-encrypted and uploaded.");
+    println!("The server now stores only ciphertext for this vault.");
     Ok(())
 }
 

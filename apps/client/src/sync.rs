@@ -135,6 +135,41 @@ pub async fn run_sync(
     Ok(result)
 }
 
+/// Re-encrypt and re-upload every local file in the vault, creating new
+/// encrypted revisions on the server. Used to migrate a vault that was
+/// previously synced in plaintext.
+///
+/// The caller must (1) have reconciled the local copy with the server first
+/// (e.g. a normal plaintext sync) so every file is present locally, and (2)
+/// ensure other devices are not syncing concurrently. Each file is force-
+/// uploaded at its current revision; the local baseline keeps the plaintext
+/// hash so later syncs see the vault as up to date.
+pub async fn migrate_vault_to_e2ee(
+    db: &LocalDb,
+    vault_path: &Path,
+    auth: &crate::auth::AuthState,
+    vault_id: &str,
+    vault_key: &VaultKey,
+    ignore_patterns: &[String],
+    sync_obsidian_config: bool,
+) -> Result<usize> {
+    let mut scanner = scanner::Scanner::new(vault_path);
+    scanner.ignore_patterns = ignore_patterns.to_vec();
+    scanner.skip_obsidian = !sync_obsidian_config;
+    let scanned = scanner.scan()?;
+
+    let client = reqwest::Client::new();
+    let mut count = 0;
+    for file in &scanned {
+        tracing::info!("re-encrypting: {}", file.path);
+        force_upload(db, vault_path, &client, auth, vault_id, file, Some(vault_key))
+            .await
+            .with_context(|| format!("failed to re-encrypt {}", file.path))?;
+        count += 1;
+    }
+    Ok(count)
+}
+
 fn build_sync_plan(
     db: &LocalDb,
     scanned: &[ScannedFile],

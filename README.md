@@ -131,21 +131,25 @@ WebSocket upgrade handling and rate limiting for auth endpoints — is provided 
 ## End-to-End Encryption (optional)
 
 obsync can encrypt file contents with AES-256-GCM before they leave your device,
-so the server only ever stores ciphertext. Set it up on a fresh vault:
+so the server only ever stores ciphertext.
 
 ```bash
-obsync e2ee setup     # generates a master key, prints a 24-word recovery phrase
+obsync e2ee setup     # fresh vault: generate a master key + print recovery phrase
+obsync e2ee migrate   # existing plaintext vault: re-encrypt all files on the server
 obsync e2ee status    # show E2EE state for the active vault
 obsync e2ee export    # re-display the recovery phrase
 obsync e2ee import    # on another device: paste the phrase to share the key
 ```
 
+Use `setup` on a brand-new vault, or `migrate` to turn on E2EE for a vault that
+has already been synced in plaintext (it re-encrypts and re-uploads everything;
+stop obsync on your other devices first, then `import` the recovery phrase
+there).
+
 The master key is stored in your OS keyring and never written to disk in
 plaintext. **Write down the recovery phrase** — it is the only way to decrypt
 your vault if you lose all devices. File paths, sizes, and timestamps remain
-visible to the server (needed for sync); only contents are encrypted. Enable
-E2EE before populating a vault — re-encrypting an already-synced vault is not
-yet automated.
+visible to the server (needed for sync); only contents are encrypted.
 
 ## Troubleshooting
 
