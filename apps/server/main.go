@@ -244,6 +244,19 @@ func firstTimeSetup(authStore *store.AuthStore) error {
 		return nil
 	}
 
+	// Non-interactive bootstrap for Docker / automated setups.
+	if envUser := strings.TrimSpace(os.Getenv("OBSYNC_ADMIN_USERNAME")); envUser != "" {
+		envPass := os.Getenv("OBSYNC_ADMIN_PASSWORD")
+		if len(envPass) < 6 {
+			return fmt.Errorf("OBSYNC_ADMIN_PASSWORD must be at least 6 characters")
+		}
+		if _, err := authStore.CreateUser(envUser, envPass); err != nil {
+			return fmt.Errorf("failed to create admin: %w", err)
+		}
+		slog.Info("admin account created from environment", "username", envUser)
+		return nil
+	}
+
 	fmt.Print("Enter admin username: ")
 	var username string
 	fmt.Scanln(&username)
