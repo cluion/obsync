@@ -17,13 +17,13 @@ import (
 )
 
 type S3Config struct {
-	Endpoint    string `toml:"endpoint" json:"endpoint"`
-	Region      string `toml:"region" json:"region"`
-	Bucket      string `toml:"bucket" json:"bucket"`
-	AccessKey   string `toml:"access_key" json:"access_key"`
-	SecretKey   string `toml:"secret_key" json:"secret_key"`
-	PathPrefix  string `toml:"path_prefix" json:"path_prefix"`
-	UsePathStyle bool  `toml:"use_path_style" json:"use_path_style"`
+	Endpoint     string `toml:"endpoint" json:"endpoint"`
+	Region       string `toml:"region" json:"region"`
+	Bucket       string `toml:"bucket" json:"bucket"`
+	AccessKey    string `toml:"access_key" json:"access_key"`
+	SecretKey    string `toml:"secret_key" json:"secret_key"`
+	PathPrefix   string `toml:"path_prefix" json:"path_prefix"`
+	UsePathStyle bool   `toml:"use_path_style" json:"use_path_style"`
 }
 
 type S3Storage struct {
@@ -247,7 +247,9 @@ func (s *S3Storage) HealthCheck() error {
 
 func (s *S3Storage) WalkFiles(vaultID string, fn func(relPath string, reader io.Reader) error) error {
 	ctx := context.Background()
-	prefix := s.s3Key(vaultID, "") + "/"
+	// s3Key(vaultID, "") already yields a trailing-slash prefix (e.g. "v1/" or
+	// "prefix/v1/"); do not append another slash or the List prefix won't match.
+	prefix := s.s3Key(vaultID, "")
 
 	paginator := s3.NewListObjectsV2Paginator(s.client, &s3.ListObjectsV2Input{
 		Bucket: aws.String(s.bucket),

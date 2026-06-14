@@ -3,6 +3,7 @@ package middleware
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"strings"
 
@@ -51,6 +52,11 @@ func JWTMiddleware(secret string, publicPaths []string) func(http.Handler) http.
 
 			claims := &Claims{}
 			token, err := jwt.ParseWithClaims(tokenStr, claims, func(t *jwt.Token) (interface{}, error) {
+				// Reject any token not signed with HMAC to prevent algorithm
+				// confusion attacks (e.g. "none" or asymmetric "alg" headers).
+				if _, ok := t.Method.(*jwt.SigningMethodHMAC); !ok {
+					return nil, fmt.Errorf("unexpected signing method: %v", t.Header["alg"])
+				}
 				return []byte(secret), nil
 			})
 
