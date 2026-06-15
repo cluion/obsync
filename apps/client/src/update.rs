@@ -2,7 +2,6 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 pub const CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -96,7 +95,7 @@ pub async fn check_for_update(
     let releases: Vec<GitHubRelease> = resp.json().await?;
 
     let target = target_triple();
-    let asset_name = format!("obsync-{}-{}.tar.gz", "{}", target);
+    let _asset_name = format!("obsync-{}-{}.tar.gz", "{}", target);
 
     for release in &releases {
         if release.prerelease && channel != "beta" {

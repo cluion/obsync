@@ -1,5 +1,4 @@
 use obsync::db::{FileEntry, LocalDb};
-use std::path::Path;
 use tempfile::TempDir;
 
 fn setup_db() -> (TempDir, LocalDb) {

@@ -1,4 +1,4 @@
-use obsync::retry::{self, ErrorClass, RetryConfig, calculate_backoff};
+use obsync::retry::{self, RetryConfig, calculate_backoff};
 
 #[test]
 fn test_is_retryable() {

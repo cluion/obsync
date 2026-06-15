@@ -32,7 +32,7 @@ pub fn write_conflict_backup(
 
     if let Some(parent) = conflict_path.parent() {
         std::fs::create_dir_all(parent)
-            .with_context(|| format!("failed to create dir for conflict file"))?;
+            .with_context(|| "failed to create dir for conflict file".to_string())?;
     }
 
     let tmp_path = conflict_path.with_extension("tmp");

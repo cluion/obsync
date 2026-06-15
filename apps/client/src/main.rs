@@ -1,3 +1,8 @@
+// The binary re-declares the library modules via `mod`, so the CLI does not
+// exercise every helper that library consumers (and tests) use. Allow dead_code
+// here so those legitimately-unused-in-the-binary items don't fail the build.
+#![allow(dead_code)]
+
 mod auth;
 mod catchup;
 mod config;
@@ -280,7 +285,7 @@ async fn cmd_login(server: &str, username: &str, password: Option<String>) -> Re
 
 fn cmd_logout() -> Result<()> {
     let lock = daemon::PidLock::new();
-    if lock.read_pid().map(|p| daemon::is_process_running(p)).unwrap_or(false) {
+    if lock.read_pid().map(daemon::is_process_running).unwrap_or(false) {
         anyhow::bail!("Error: daemon is running. Stop it first with `obsync stop`");
     }
 
@@ -688,7 +693,7 @@ async fn cmd_status() -> Result<()> {
     })?;
 
     let lock = daemon::PidLock::new();
-    let running = lock.read_pid().map(|p| daemon::is_process_running(p)).unwrap_or(false);
+    let running = lock.read_pid().map(daemon::is_process_running).unwrap_or(false);
 
     println!("Obsync Status");
     println!("─────────────────────────────");
@@ -740,12 +745,9 @@ async fn cmd_status() -> Result<()> {
 
     // Check for updates
     let http = reqwest::Client::new();
-    match update::check_for_update(&http, "stable").await {
-        Ok(Some(info)) => {
-            println!();
-            println!("{}", update::format_update_status(&Some(info)));
-        }
-        _ => {}
+    if let Ok(Some(info)) = update::check_for_update(&http, "stable").await {
+        println!();
+        println!("{}", update::format_update_status(&Some(info)));
     }
 
     Ok(())

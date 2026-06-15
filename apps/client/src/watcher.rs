@@ -87,7 +87,7 @@ impl FileWatcher {
                 };
 
                 // Detect if this is a rename event (macOS kqueue reports mv as ModifyKind::Name)
-                let is_rename_event = matches!(event.kind, EventKind::Modify(notify::event::ModifyKind::Name(_)));
+                let _is_rename_event = matches!(event.kind, EventKind::Modify(notify::event::ModifyKind::Name(_)));
 
                 for path in &event.paths {
                     if path.is_dir() {

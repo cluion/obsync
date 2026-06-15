@@ -612,176 +612,6 @@ pub async fn delete_file_remote(
     Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::db::LocalDb;
-    use crate::scanner::ScannedFile;
-    use std::path::Path;
-
-    fn make_scanned(path: &str, hash: &str) -> ScannedFile {
-        ScannedFile { path: path.to_string(), hash: hash.to_string(), size: 100, mtime: 1000 }
-    }
-
-    fn make_server(path: &str, hash: &str, rev: i64) -> ServerFileMeta {
-        ServerFileMeta { path: path.to_string(), rev_counter: rev, hash: hash.to_string(), size: 100, mtime: 1000 }
-    }
-
-    fn set_baseline(db: &LocalDb, path: &str, hash: &str, rev: i64) {
-        db.upsert_file(&FileEntry {
-            path: path.to_string(),
-            rev_counter: rev,
-            hash: hash.to_string(),
-            size: 100,
-            mtime: 1000,
-            local_mtime: 1000,
-            pending_upload: false,
-            deleted: false,
-            updated_at: 0,
-        })
-        .unwrap();
-    }
-
-    // Under E2EE the server hash is the ciphertext hash (here a stand-in string
-    // that never equals a plaintext hash). The plan must rely on the local
-    // baseline, not on comparing plaintext to server hash.
-
-    #[test]
-    fn test_e2ee_plan_skips_unchanged() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let db = LocalDb::open(&dir.path().join("test.db")).unwrap();
-        set_baseline(&db, "a.md", "plain1", 3);
-        let scanned = vec![make_scanned("a.md", "plain1")]; // unchanged locally
-        let server = vec![make_server("a.md", "cipherhash", 3)]; // same rev
-        let plan = build_sync_plan(&db, &scanned, &server, true);
-        assert_eq!(plan.to_skip.len(), 1);
-        assert_eq!(plan.to_upload.len(), 0);
-        assert_eq!(plan.to_download.len(), 0);
-    }
-
-    #[test]
-    fn test_e2ee_plan_local_change_uploads() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let db = LocalDb::open(&dir.path().join("test.db")).unwrap();
-        set_baseline(&db, "a.md", "plain1", 3);
-        let scanned = vec![make_scanned("a.md", "plain2")]; // edited locally
-        let server = vec![make_server("a.md", "cipherhash", 3)]; // same rev
-        let plan = build_sync_plan(&db, &scanned, &server, true);
-        assert_eq!(plan.to_upload.len(), 1);
-        assert_eq!(plan.to_download.len(), 0);
-    }
-
-    #[test]
-    fn test_e2ee_plan_remote_change_downloads() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let db = LocalDb::open(&dir.path().join("test.db")).unwrap();
-        set_baseline(&db, "a.md", "plain1", 3);
-        let scanned = vec![make_scanned("a.md", "plain1")]; // unchanged locally
-        let server = vec![make_server("a.md", "cipherhash", 4)]; // rev advanced
-        let plan = build_sync_plan(&db, &scanned, &server, true);
-        assert_eq!(plan.to_download.len(), 1);
-        assert_eq!(plan.to_upload.len(), 0);
-    }
-
-    #[test]
-    fn test_e2ee_plan_both_changed_uploads_for_conflict() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let db = LocalDb::open(&dir.path().join("test.db")).unwrap();
-        set_baseline(&db, "a.md", "plain1", 3);
-        let scanned = vec![make_scanned("a.md", "plain2")]; // edited locally
-        let server = vec![make_server("a.md", "cipherhash", 4)]; // and remotely
-        let plan = build_sync_plan(&db, &scanned, &server, true);
-        // Uploads with baseline rev; server 409 then triggers conflict handling.
-        assert_eq!(plan.to_upload.len(), 1);
-    }
-
-    #[test]
-    fn test_e2ee_plan_no_baseline_downloads() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let db = LocalDb::open(&dir.path().join("test.db")).unwrap();
-        // No local baseline; cannot compare plaintext to ciphertext hash.
-        let scanned = vec![make_scanned("a.md", "plain1")];
-        let server = vec![make_server("a.md", "cipherhash", 1)];
-        let plan = build_sync_plan(&db, &scanned, &server, true);
-        assert_eq!(plan.to_download.len(), 1);
-        assert_eq!(plan.to_upload.len(), 0);
-    }
-
-    #[test]
-    fn test_e2ee_plan_local_only_uploads() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let db = LocalDb::open(&dir.path().join("test.db")).unwrap();
-        let scanned = vec![make_scanned("new.md", "plain1")];
-        let server = vec![]; // not on server yet
-        let plan = build_sync_plan(&db, &scanned, &server, true);
-        assert_eq!(plan.to_upload.len(), 1);
-    }
-
-    #[test]
-    fn test_sync_plan_local_only() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let db = LocalDb::open(&dir.path().join("test.db")).unwrap();
-        let scanned = vec![make_scanned("new.md", "hash1")];
-        let server = vec![];
-        let plan = build_sync_plan(&db, &scanned, &server, false);
-        assert_eq!(plan.to_upload.len(), 1);
-        assert_eq!(plan.to_download.len(), 0);
-    }
-
-    #[test]
-    fn test_sync_plan_server_only() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let db = LocalDb::open(&dir.path().join("test.db")).unwrap();
-        let scanned = vec![];
-        let server = vec![make_server("remote.md", "hash1", 1)];
-        let plan = build_sync_plan(&db, &scanned, &server, false);
-        assert_eq!(plan.to_upload.len(), 0);
-        assert_eq!(plan.to_download.len(), 1);
-    }
-
-    #[test]
-    fn test_sync_plan_same_hash() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let db = LocalDb::open(&dir.path().join("test.db")).unwrap();
-        let scanned = vec![make_scanned("file.md", "hash1")];
-        let server = vec![make_server("file.md", "hash1", 1)];
-        let plan = build_sync_plan(&db, &scanned, &server, false);
-        assert_eq!(plan.to_skip.len(), 1);
-        assert_eq!(plan.to_upload.len(), 0);
-        assert_eq!(plan.to_download.len(), 0);
-    }
-
-    #[test]
-    fn test_sync_plan_different_hash_client_ahead() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let db = LocalDb::open(&dir.path().join("test.db")).unwrap();
-        // No local entry in db, so expected_rev defaults to server's rev (1)
-        // which equals server rev -> client should upload
-        let scanned = vec![make_scanned("file.md", "hash_local")];
-        let server = vec![make_server("file.md", "hash_server", 1)];
-        let plan = build_sync_plan(&db, &scanned, &server, false);
-        assert_eq!(plan.to_upload.len(), 1);
-    }
-
-    #[test]
-    fn test_sync_plan_different_hash_server_ahead() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let db = LocalDb::open(&dir.path().join("test.db")).unwrap();
-        // Local has rev 1, server has rev 2 -> server is ahead, download
-        db.upsert_file(&crate::db::FileEntry {
-            path: "file.md".to_string(),
-            rev_counter: 1,
-            hash: "hash_local".to_string(),
-            size: 100, mtime: 1000, local_mtime: 1000,
-            pending_upload: false, deleted: false, updated_at: 0,
-        }).unwrap();
-        let scanned = vec![make_scanned("file.md", "hash_local")];
-        let server = vec![make_server("file.md", "hash_server", 2)];
-        let plan = build_sync_plan(&db, &scanned, &server, false);
-        assert_eq!(plan.to_download.len(), 1);
-    }
-}
-
 async fn download_content_only(
     client: &reqwest::Client,
     auth: &crate::auth::AuthState,
@@ -965,8 +795,7 @@ fn should_ignore_path(path: &str, patterns: &[String], sync_obsidian_config: boo
         if pattern.contains('/') {
             continue;
         }
-        if pattern.starts_with('*') {
-            let suffix = &pattern[1..];
+        if let Some(suffix) = pattern.strip_prefix('*') {
             if file_name.ends_with(suffix) {
                 return true;
             }
@@ -979,4 +808,174 @@ fn should_ignore_path(path: &str, patterns: &[String], sync_obsidian_config: boo
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::LocalDb;
+    use crate::scanner::ScannedFile;
+    
+
+    fn make_scanned(path: &str, hash: &str) -> ScannedFile {
+        ScannedFile { path: path.to_string(), hash: hash.to_string(), size: 100, mtime: 1000 }
+    }
+
+    fn make_server(path: &str, hash: &str, rev: i64) -> ServerFileMeta {
+        ServerFileMeta { path: path.to_string(), rev_counter: rev, hash: hash.to_string(), size: 100, mtime: 1000 }
+    }
+
+    fn set_baseline(db: &LocalDb, path: &str, hash: &str, rev: i64) {
+        db.upsert_file(&FileEntry {
+            path: path.to_string(),
+            rev_counter: rev,
+            hash: hash.to_string(),
+            size: 100,
+            mtime: 1000,
+            local_mtime: 1000,
+            pending_upload: false,
+            deleted: false,
+            updated_at: 0,
+        })
+        .unwrap();
+    }
+
+    // Under E2EE the server hash is the ciphertext hash (here a stand-in string
+    // that never equals a plaintext hash). The plan must rely on the local
+    // baseline, not on comparing plaintext to server hash.
+
+    #[test]
+    fn test_e2ee_plan_skips_unchanged() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = LocalDb::open(&dir.path().join("test.db")).unwrap();
+        set_baseline(&db, "a.md", "plain1", 3);
+        let scanned = vec![make_scanned("a.md", "plain1")]; // unchanged locally
+        let server = vec![make_server("a.md", "cipherhash", 3)]; // same rev
+        let plan = build_sync_plan(&db, &scanned, &server, true);
+        assert_eq!(plan.to_skip.len(), 1);
+        assert_eq!(plan.to_upload.len(), 0);
+        assert_eq!(plan.to_download.len(), 0);
+    }
+
+    #[test]
+    fn test_e2ee_plan_local_change_uploads() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = LocalDb::open(&dir.path().join("test.db")).unwrap();
+        set_baseline(&db, "a.md", "plain1", 3);
+        let scanned = vec![make_scanned("a.md", "plain2")]; // edited locally
+        let server = vec![make_server("a.md", "cipherhash", 3)]; // same rev
+        let plan = build_sync_plan(&db, &scanned, &server, true);
+        assert_eq!(plan.to_upload.len(), 1);
+        assert_eq!(plan.to_download.len(), 0);
+    }
+
+    #[test]
+    fn test_e2ee_plan_remote_change_downloads() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = LocalDb::open(&dir.path().join("test.db")).unwrap();
+        set_baseline(&db, "a.md", "plain1", 3);
+        let scanned = vec![make_scanned("a.md", "plain1")]; // unchanged locally
+        let server = vec![make_server("a.md", "cipherhash", 4)]; // rev advanced
+        let plan = build_sync_plan(&db, &scanned, &server, true);
+        assert_eq!(plan.to_download.len(), 1);
+        assert_eq!(plan.to_upload.len(), 0);
+    }
+
+    #[test]
+    fn test_e2ee_plan_both_changed_uploads_for_conflict() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = LocalDb::open(&dir.path().join("test.db")).unwrap();
+        set_baseline(&db, "a.md", "plain1", 3);
+        let scanned = vec![make_scanned("a.md", "plain2")]; // edited locally
+        let server = vec![make_server("a.md", "cipherhash", 4)]; // and remotely
+        let plan = build_sync_plan(&db, &scanned, &server, true);
+        // Uploads with baseline rev; server 409 then triggers conflict handling.
+        assert_eq!(plan.to_upload.len(), 1);
+    }
+
+    #[test]
+    fn test_e2ee_plan_no_baseline_downloads() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = LocalDb::open(&dir.path().join("test.db")).unwrap();
+        // No local baseline; cannot compare plaintext to ciphertext hash.
+        let scanned = vec![make_scanned("a.md", "plain1")];
+        let server = vec![make_server("a.md", "cipherhash", 1)];
+        let plan = build_sync_plan(&db, &scanned, &server, true);
+        assert_eq!(plan.to_download.len(), 1);
+        assert_eq!(plan.to_upload.len(), 0);
+    }
+
+    #[test]
+    fn test_e2ee_plan_local_only_uploads() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = LocalDb::open(&dir.path().join("test.db")).unwrap();
+        let scanned = vec![make_scanned("new.md", "plain1")];
+        let server = vec![]; // not on server yet
+        let plan = build_sync_plan(&db, &scanned, &server, true);
+        assert_eq!(plan.to_upload.len(), 1);
+    }
+
+    #[test]
+    fn test_sync_plan_local_only() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = LocalDb::open(&dir.path().join("test.db")).unwrap();
+        let scanned = vec![make_scanned("new.md", "hash1")];
+        let server = vec![];
+        let plan = build_sync_plan(&db, &scanned, &server, false);
+        assert_eq!(plan.to_upload.len(), 1);
+        assert_eq!(plan.to_download.len(), 0);
+    }
+
+    #[test]
+    fn test_sync_plan_server_only() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = LocalDb::open(&dir.path().join("test.db")).unwrap();
+        let scanned = vec![];
+        let server = vec![make_server("remote.md", "hash1", 1)];
+        let plan = build_sync_plan(&db, &scanned, &server, false);
+        assert_eq!(plan.to_upload.len(), 0);
+        assert_eq!(plan.to_download.len(), 1);
+    }
+
+    #[test]
+    fn test_sync_plan_same_hash() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = LocalDb::open(&dir.path().join("test.db")).unwrap();
+        let scanned = vec![make_scanned("file.md", "hash1")];
+        let server = vec![make_server("file.md", "hash1", 1)];
+        let plan = build_sync_plan(&db, &scanned, &server, false);
+        assert_eq!(plan.to_skip.len(), 1);
+        assert_eq!(plan.to_upload.len(), 0);
+        assert_eq!(plan.to_download.len(), 0);
+    }
+
+    #[test]
+    fn test_sync_plan_different_hash_client_ahead() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = LocalDb::open(&dir.path().join("test.db")).unwrap();
+        // No local entry in db, so expected_rev defaults to server's rev (1)
+        // which equals server rev -> client should upload
+        let scanned = vec![make_scanned("file.md", "hash_local")];
+        let server = vec![make_server("file.md", "hash_server", 1)];
+        let plan = build_sync_plan(&db, &scanned, &server, false);
+        assert_eq!(plan.to_upload.len(), 1);
+    }
+
+    #[test]
+    fn test_sync_plan_different_hash_server_ahead() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = LocalDb::open(&dir.path().join("test.db")).unwrap();
+        // Local has rev 1, server has rev 2 -> server is ahead, download
+        db.upsert_file(&crate::db::FileEntry {
+            path: "file.md".to_string(),
+            rev_counter: 1,
+            hash: "hash_local".to_string(),
+            size: 100, mtime: 1000, local_mtime: 1000,
+            pending_upload: false, deleted: false, updated_at: 0,
+        }).unwrap();
+        let scanned = vec![make_scanned("file.md", "hash_local")];
+        let server = vec![make_server("file.md", "hash_server", 2)];
+        let plan = build_sync_plan(&db, &scanned, &server, false);
+        assert_eq!(plan.to_download.len(), 1);
+    }
 }

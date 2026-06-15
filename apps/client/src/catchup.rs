@@ -52,8 +52,6 @@ struct WsEvent {
     event_type: String,
     path: String,
     #[serde(default)]
-    rev: String,
-    #[serde(default)]
     old_path: String,
 }
 
@@ -139,21 +137,19 @@ async fn process_events(
                         if let Err(e) = std::fs::rename(&old_full, &new_full) {
                             tracing::error!("catchup rename error: {}", e);
                             result.errors += 1;
-                        } else {
-                            if let Some(entry) = db.get_file(&norm_old).ok().flatten() {
-                                let _ = db.upsert_file(&crate::db::FileEntry {
-                                    path: norm_new.clone(),
-                                    rev_counter: entry.rev_counter + 1,
-                                    hash: entry.hash,
-                                    size: entry.size,
-                                    mtime: entry.mtime,
-                                    local_mtime: entry.local_mtime,
-                                    pending_upload: false,
-                                    deleted: false,
-                                    updated_at: 0,
-                                });
-                                let _ = db.remove_file(&norm_old);
-                            }
+                        } else if let Some(entry) = db.get_file(&norm_old).ok().flatten() {
+                            let _ = db.upsert_file(&crate::db::FileEntry {
+                                path: norm_new.clone(),
+                                rev_counter: entry.rev_counter + 1,
+                                hash: entry.hash,
+                                size: entry.size,
+                                mtime: entry.mtime,
+                                local_mtime: entry.local_mtime,
+                                pending_upload: false,
+                                deleted: false,
+                                updated_at: 0,
+                            });
+                            let _ = db.remove_file(&norm_old);
                         }
                     }
                 }

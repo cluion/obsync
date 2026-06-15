@@ -1,4 +1,4 @@
-use obsync::doctor::{self, DoctorResult, CheckResult};
+use obsync::doctor::{DoctorResult, CheckResult};
 
 #[test]
 fn test_doctor_result_exit_code_pass() {

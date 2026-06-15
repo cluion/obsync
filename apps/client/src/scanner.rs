@@ -106,8 +106,7 @@ impl Scanner {
         }
 
         for pattern in &self.ignore_patterns {
-            if pattern.starts_with('*') {
-                let suffix = &pattern[1..];
+            if let Some(suffix) = pattern.strip_prefix('*') {
                 if file_name.ends_with(suffix) {
                     return true;
                 }

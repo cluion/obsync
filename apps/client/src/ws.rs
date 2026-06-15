@@ -155,11 +155,10 @@ impl WsClient {
                     match serde_json::from_str::<WsEvent>(&text) {
                         Ok(event) => {
                             self.last_seen_seq.store(event.seq, Ordering::SeqCst);
-                            if event.device_id != self.device_id {
-                                if self.event_tx.send(event).await.is_err() {
+                            if event.device_id != self.device_id
+                                && self.event_tx.send(event).await.is_err() {
                                     break;
                                 }
-                            }
                         }
                         Err(e) => {
                             debug!("failed to parse ws event: {}", e);

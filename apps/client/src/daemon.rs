@@ -1,10 +1,16 @@
 use anyhow::{Context, Result};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use tracing::{info, warn};
 
 pub struct PidLock {
     pid_path: PathBuf,
+}
+
+impl Default for PidLock {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl PidLock {

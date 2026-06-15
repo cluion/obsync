@@ -32,17 +32,14 @@ pub struct VaultConfig {
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
 #[serde(rename_all = "lowercase")]
+#[derive(Default)]
 pub enum ObsidianPolicy {
     Sync,
+    #[default]
     Ignore,
     Manual,
 }
 
-impl Default for ObsidianPolicy {
-    fn default() -> Self {
-        ObsidianPolicy::Ignore
-    }
-}
 
 impl Default for AppConfig {
     fn default() -> Self {

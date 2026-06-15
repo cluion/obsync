@@ -37,7 +37,7 @@ impl RetryConfig {
 pub fn is_retryable(status: reqwest::StatusCode) -> bool {
     match status.as_u16() {
         408 | 429 => true,
-        s if s >= 500 && s < 600 => true,
+        s if (500..600).contains(&s) => true,
         _ => false,
     }
 }

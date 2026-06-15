@@ -52,7 +52,7 @@ pub async fn cmd_key_generate(
 
     let req = GenerateKeyRequest {
         ttl_seconds: ttl,
-        max_uses: max_uses,
+        max_uses,
     };
 
     let resp = client

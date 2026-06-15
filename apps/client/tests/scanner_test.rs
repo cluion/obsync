@@ -26,7 +26,7 @@ fn test_scan_finds_all_files() {
     assert!(paths.iter().any(|p| p.contains("daily/2026.md")));
     assert!(paths.iter().any(|p| p.contains("projects.md")));
     assert!(paths.iter().any(|p| p.contains("image.png")));
-    assert!(paths.iter().any(|p| *p == "root.md"));
+    assert!(paths.contains(&"root.md"));
 }
 
 #[test]
