@@ -6,7 +6,7 @@ We take security vulnerabilities seriously. If you discover a security issue in 
 
 ### Preferred Method: GitHub Security Advisories
 
-Report vulnerabilities through [GitHub Security Advisories](https://github.com/ngame/obsync/security/advisories/new). This allows us to coordinate a fix and disclosure.
+Report vulnerabilities through [GitHub Security Advisories](https://github.com/cluion/obsync/security/advisories/new). This allows us to coordinate a fix and disclosure.
 
 ### Alternative: Email
 

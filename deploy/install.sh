@@ -2,8 +2,8 @@
 # install.sh - One-line installer for obsync client and server
 #
 # Usage:
-#   curl -fsSL https://raw.githubusercontent.com/obsync/obsync/main/deploy/install.sh | bash
-#   curl -fsSL https://raw.githubusercontent.com/obsync/obsync/main/deploy/install.sh | bash -s -- --server
+#   curl -fsSL https://raw.githubusercontent.com/cluion/obsync/main/deploy/install.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/cluion/obsync/main/deploy/install.sh | bash -s -- --server
 #
 # Flags:
 #   --client   Install the obsync client (default)
@@ -12,7 +12,7 @@
 #
 set -euo pipefail
 
-REPO="obsync/obsync"
+REPO="cluion/obsync"
 GITHUB_API="https://api.github.com/repos/${REPO}"
 GITHUB_RELEASES="https://github.com/${REPO}/releases/download"
 

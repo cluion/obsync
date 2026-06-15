@@ -22,7 +22,7 @@ obsync keeps your Obsidian vault in sync across multiple devices using your own 
 
 ```bash
 # 1. Install the client
-curl -sSL https://github.com/ngame/obsync/releases/latest/download/obsync-install.sh | sh
+curl -sSL https://github.com/cluion/obsync/releases/latest/download/obsync-install.sh | sh
 
 # 2. Set up your server (or use an existing one)
 docker compose -f deploy/docker-compose.yml up -d
@@ -39,7 +39,7 @@ obsync start      # start the sync daemon
 
 **Binary (macOS / Linux / Windows):**
 
-Download the latest release from [GitHub Releases](https://github.com/ngame/obsync/releases).
+Download the latest release from [GitHub Releases](https://github.com/cluion/obsync/releases).
 On Windows, `obsync install` registers a per-user Scheduled Task that starts the
 sync daemon at logon (no administrator rights required); `obsync uninstall`
 removes it.
@@ -47,20 +47,20 @@ removes it.
 **Homebrew:**
 
 ```bash
-brew tap ngame/obsync
+brew tap cluion/tap
 brew install obsync
 ```
 
 **Install script:**
 
 ```bash
-curl -sSL https://github.com/ngame/obsync/releases/latest/download/obsync-install.sh | sh
+curl -sSL https://github.com/cluion/obsync/releases/latest/download/obsync-install.sh | sh
 ```
 
 **From source:**
 
 ```bash
-git clone https://github.com/ngame/obsync.git
+git clone https://github.com/cluion/obsync.git
 cd obsync
 make build-client
 # binary at apps/client/target/release/obsync
@@ -70,7 +70,7 @@ make build-client
 
 **Binary:**
 
-Download from [GitHub Releases](https://github.com/ngame/obsync/releases).
+Download from [GitHub Releases](https://github.com/cluion/obsync/releases).
 
 **Docker:**
 
