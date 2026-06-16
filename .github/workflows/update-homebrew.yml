@@ -10,6 +10,8 @@ permissions:
 jobs:
   update-tap:
     runs-on: ubuntu-latest
+    # Don't update the Homebrew tap for pre-releases (e.g. v0.1.0-rc1).
+    if: ${{ !github.event.release.prerelease }}
     steps:
       - name: Checkout main repo
         uses: actions/checkout@v4
