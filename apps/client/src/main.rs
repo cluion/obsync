@@ -26,7 +26,7 @@ use clap::{Parser, Subcommand};
 use std::path::Path;
 
 #[derive(Parser)]
-#[command(name = "obsync", version, about = "Obsidian Vault sync client")]
+#[command(name = "obsync", version = version::CLIENT_VERSION, about = "Obsidian Vault sync client")]
 struct Cli {
     #[command(subcommand)]
     command: Commands,

@@ -56,7 +56,12 @@ jobs:
         with:
           targets: ${{ matrix.target }}
       - name: Build
-        run: cargo build --release --target ${{ matrix.target }}
+        shell: bash
+        # The git tag is the single source of truth for the version; build.rs
+        # bakes OBSYNC_VERSION into the binary, falling back to Cargo.toml locally.
+        run: |
+          export OBSYNC_VERSION="${TAG#v}"
+          cargo build --release --target ${{ matrix.target }}
       - name: Package and upload
         shell: bash
         run: |
@@ -99,7 +104,7 @@ jobs:
         shell: bash
         run: |
           VER="${TAG#v}"
-          CGO_ENABLED=1 go build -o obsync-server .
+          CGO_ENABLED=1 go build -ldflags "-X main.serverVersion=${VER}" -o obsync-server .
           asset="server_${VER}_${{ matrix.goos }}_${{ matrix.goarch }}.tar.gz"
           tar czf "$asset" obsync-server
           gh release upload "$TAG" "$asset" --repo "$REPO" --clobber

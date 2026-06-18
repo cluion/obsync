@@ -4,7 +4,9 @@ use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub const CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+// Mirror version::CLIENT_VERSION so the git tag stays the single source of
+// truth — both resolve to the value baked in by build.rs.
+pub const CLIENT_VERSION: &str = env!("OBSYNC_PKG_VERSION");
 
 #[derive(Debug, Deserialize)]
 struct GitHubRelease {
