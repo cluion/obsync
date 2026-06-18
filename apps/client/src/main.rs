@@ -484,33 +484,31 @@ async fn cmd_daemon(foreground: bool) -> Result<()> {
                                 }
                                 tracing::info!("ws: deleted {}", event.path);
                             }
-                            "rename" => {
-                                if !event.old_path.is_empty() {
-                                    let old_full = vault_path.join(&event.old_path);
-                                    let new_full = vault_path.join(&event.path);
-                                    if let Some(parent) = new_full.parent() {
-                                        let _ = std::fs::create_dir_all(parent);
-                                    }
-                                    if old_full.exists() {
-                                        if let Err(e) = std::fs::rename(&old_full, &new_full) {
-                                            tracing::error!("ws: rename error: {}", e);
-                                        } else if let Some(entry) = db.get_file(&event.old_path).ok().flatten() {
-                                            let _ = db.upsert_file(&db::FileEntry {
-                                                path: event.path.clone(),
-                                                rev_counter: entry.rev_counter + 1,
-                                                hash: entry.hash,
-                                                size: entry.size,
-                                                mtime: entry.mtime,
-                                                local_mtime: entry.local_mtime,
-                                                pending_upload: false,
-                                                deleted: false,
-                                                updated_at: 0,
-                                            });
-                                            let _ = db.remove_file(&event.old_path);
-                                        }
-                                    }
-                                    tracing::info!("ws: renamed {} -> {}", event.old_path, event.path);
+                            "rename" if !event.old_path.is_empty() => {
+                                let old_full = vault_path.join(&event.old_path);
+                                let new_full = vault_path.join(&event.path);
+                                if let Some(parent) = new_full.parent() {
+                                    let _ = std::fs::create_dir_all(parent);
                                 }
+                                if old_full.exists() {
+                                    if let Err(e) = std::fs::rename(&old_full, &new_full) {
+                                        tracing::error!("ws: rename error: {}", e);
+                                    } else if let Some(entry) = db.get_file(&event.old_path).ok().flatten() {
+                                        let _ = db.upsert_file(&db::FileEntry {
+                                            path: event.path.clone(),
+                                            rev_counter: entry.rev_counter + 1,
+                                            hash: entry.hash,
+                                            size: entry.size,
+                                            mtime: entry.mtime,
+                                            local_mtime: entry.local_mtime,
+                                            pending_upload: false,
+                                            deleted: false,
+                                            updated_at: 0,
+                                        });
+                                        let _ = db.remove_file(&event.old_path);
+                                    }
+                                }
+                                tracing::info!("ws: renamed {} -> {}", event.old_path, event.path);
                             }
                             _ => {}
                         }
