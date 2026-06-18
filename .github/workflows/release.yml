@@ -154,4 +154,6 @@ jobs:
           context: .
           file: deploy/Dockerfile
           push: true
+          build-args: |
+            VERSION=${{ github.ref_name }}
           tags: ghcr.io/${{ github.repository }}:${{ github.ref_name }}
