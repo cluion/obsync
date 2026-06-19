@@ -39,7 +39,9 @@ jobs:
         include:
           - { os: ubuntu-latest,    target: x86_64-unknown-linux-gnu }
           - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu }
-          - { os: macos-13,         target: x86_64-apple-darwin }
+          # Both macOS targets build on the arm64 runner; x86_64 cross-compiles
+          # there, since GitHub is retiring the Intel macos-13 runners.
+          - { os: macos-latest,     target: x86_64-apple-darwin }
           - { os: macos-latest,     target: aarch64-apple-darwin }
           - { os: windows-latest,   target: x86_64-pc-windows-msvc }
     runs-on: ${{ matrix.os }}
@@ -84,7 +86,9 @@ jobs:
         include:
           - { os: ubuntu-latest,    goos: linux,  goarch: amd64 }
           - { os: ubuntu-24.04-arm, goos: linux,  goarch: arm64 }
-          - { os: macos-13,         goos: darwin, goarch: amd64 }
+          # darwin/amd64 cross-compiles on the arm64 runner (Intel macos-13 is
+          # being retired); CGO needs an explicit clang arch, set in the build.
+          - { os: macos-latest,     goos: darwin, goarch: amd64 }
           - { os: macos-latest,     goos: darwin, goarch: arm64 }
     runs-on: ${{ matrix.os }}
     env:
@@ -99,12 +103,19 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: '1.26'
-      # Built natively per OS/arch so CGO (go-sqlite3) needs no cross toolchain.
+      # Each OS/arch builds on its own runner; only darwin/amd64 cross-compiles
+      # (on the arm64 macOS runner), where CGO (go-sqlite3) needs a clang arch.
       - name: Build and upload
         shell: bash
         run: |
           VER="${TAG#v}"
-          CGO_ENABLED=1 go build -ldflags "-X main.serverVersion=${VER}" -o obsync-server .
+          export CGO_ENABLED=1 GOOS="${{ matrix.goos }}" GOARCH="${{ matrix.goarch }}"
+          # Cross-compiling amd64 from the arm64 macOS runner needs an explicit
+          # clang target arch; native builds use the default toolchain.
+          if [ "$GOOS/$GOARCH" = "darwin/amd64" ]; then
+            export CC="clang -arch x86_64"
+          fi
+          go build -ldflags "-X main.serverVersion=${VER}" -o obsync-server .
           asset="server_${VER}_${{ matrix.goos }}_${{ matrix.goarch }}.tar.gz"
           tar czf "$asset" obsync-server
           gh release upload "$TAG" "$asset" --repo "$REPO" --clobber
