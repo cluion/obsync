@@ -19,7 +19,7 @@ test-client:
 	cd apps/client && cargo test
 
 test-server:
-	cd apps/server && go test -race -cover -tags "fts5" ./...
+	cd apps/server && go test -race -cover ./...
 
 # Lint
 lint: lint-client lint-server
