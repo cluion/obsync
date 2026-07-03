@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/obsync/server/middleware"
 	"github.com/obsync/server/store"
 )
 
@@ -30,7 +31,7 @@ type GenerateKeyRequest struct {
 }
 
 func (h *SyncKeyHandler) Generate(w http.ResponseWriter, r *http.Request) {
-	userID := r.Header.Get("X-User-ID")
+	userID := middleware.GetUserID(r)
 	if userID == "" {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
@@ -58,18 +59,18 @@ func (h *SyncKeyHandler) Generate(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]interface{}{
-		"key_id":     keyID,
-		"key":        plainKey,
-		"display":    segmented,
-		"expires_at": expiresAt,
+		"key_id":      keyID,
+		"key":         plainKey,
+		"display":     segmented,
+		"expires_at":  expiresAt,
 		"ttl_seconds": req.TTLSeconds,
-		"max_uses":   req.MaxUses,
-		"hint":       "Copy this key to pair a new device. This key will not be shown again.",
+		"max_uses":    req.MaxUses,
+		"hint":        "Copy this key to pair a new device. This key will not be shown again.",
 	})
 }
 
 func (h *SyncKeyHandler) List(w http.ResponseWriter, r *http.Request) {
-	userID := r.Header.Get("X-User-ID")
+	userID := middleware.GetUserID(r)
 	if userID == "" {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
@@ -96,7 +97,7 @@ type RevokeKeyRequest struct {
 }
 
 func (h *SyncKeyHandler) Revoke(w http.ResponseWriter, r *http.Request) {
-	userID := r.Header.Get("X-User-ID")
+	userID := middleware.GetUserID(r)
 	if userID == "" {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
