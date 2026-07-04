@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"fmt"
+	"strings"
 	"time"
 
 	"golang.org/x/crypto/bcrypt"
@@ -33,6 +34,7 @@ type RefreshToken struct {
 	TokenHash string
 	CreatedAt int64
 	ExpiresAt int64
+	RotatedAt int64 // 0 = active (not yet rotated); unix time once rotated
 }
 
 type AuthStore struct {
@@ -66,16 +68,29 @@ func initAuthSchema(db *sql.DB) error {
 		CREATE INDEX IF NOT EXISTS idx_devices_user ON devices(user_id);
 
 		CREATE TABLE IF NOT EXISTS refresh_tokens (
-			id         TEXT    PRIMARY KEY,
-			device_id  TEXT    NOT NULL REFERENCES devices(id),
-			token_hash TEXT    NOT NULL,
-			created_at INTEGER NOT NULL,
-			expires_at INTEGER NOT NULL
+			id          TEXT    PRIMARY KEY,
+			device_id   TEXT    NOT NULL REFERENCES devices(id),
+			token_hash  TEXT    NOT NULL,
+			created_at  INTEGER NOT NULL,
+			expires_at  INTEGER NOT NULL,
+			rotated_at  INTEGER
 		);
 		CREATE INDEX IF NOT EXISTS idx_refresh_tokens_device ON refresh_tokens(device_id);
 		CREATE INDEX IF NOT EXISTS idx_refresh_tokens_expires ON refresh_tokens(expires_at);
 	`)
-	return err
+	if err != nil {
+		return err
+	}
+
+	// Backfill rotated_at onto refresh_tokens tables created before the
+	// column existed. CREATE TABLE IF NOT EXISTS won't alter an existing
+	// table, so add the column idempotently.
+	if _, err := db.Exec("ALTER TABLE refresh_tokens ADD COLUMN rotated_at INTEGER"); err != nil {
+		if !strings.Contains(err.Error(), "duplicate column") {
+			return fmt.Errorf("failed to add rotated_at column: %w", err)
+		}
+	}
+	return nil
 }
 
 func (s *AuthStore) HasUsers() (bool, error) {
@@ -250,7 +265,7 @@ func (s *AuthStore) RotateRefreshToken(oldToken, newToken string, deviceID strin
 	var tokenID string
 	var expiresAt int64
 	err = tx.QueryRow(
-		"SELECT id, expires_at FROM refresh_tokens WHERE token_hash = ? AND device_id = ?",
+		"SELECT id, expires_at FROM refresh_tokens WHERE token_hash = ? AND device_id = ? AND rotated_at IS NULL",
 		oldTokenHash, deviceID,
 	).Scan(&tokenID, &expiresAt)
 
@@ -265,7 +280,12 @@ func (s *AuthStore) RotateRefreshToken(oldToken, newToken string, deviceID strin
 		return fmt.Errorf("refresh token expired")
 	}
 
-	_, err = tx.Exec("DELETE FROM refresh_tokens WHERE id = ?", tokenID)
+	// Soft-delete the old token: keep its hash so a later replay is
+	// detected as reuse (and invalidates the device). Hard-deleting it
+	// made any unknown token indistinguishable from a rotated one — a DoS
+	// vector, since a bogus token + a victim's device_id would trigger
+	// InvalidateDeviceTokens and log the victim out.
+	_, err = tx.Exec("UPDATE refresh_tokens SET rotated_at = ? WHERE id = ?", time.Now().Unix(), tokenID)
 	if err != nil {
 		return err
 	}
@@ -290,12 +310,16 @@ func (s *AuthStore) IsRefreshTokenReused(token string) (bool, error) {
 	hash := sha256.Sum256([]byte(token))
 	tokenHash := hex.EncodeToString(hash[:])
 
+	// Reuse = a *rotated* token (one we issued and already turned over)
+	// being presented again. A token that was never issued does not count
+	// — the caller returns 401 without invalidating the device, so a bogus
+	// token can't be used to log out a victim.
 	var count int
 	err := s.db.QueryRow(
-		"SELECT COUNT(*) FROM refresh_tokens WHERE token_hash = ?",
+		"SELECT COUNT(*) FROM refresh_tokens WHERE token_hash = ? AND rotated_at IS NOT NULL",
 		tokenHash,
 	).Scan(&count)
-	return count == 0, err
+	return count > 0, err
 }
 
 func (s *AuthStore) InvalidateDeviceTokens(deviceID string) error {

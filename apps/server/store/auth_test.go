@@ -1,7 +1,9 @@
 package store
 
 import (
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"testing"
 	"time"
 
@@ -222,6 +224,21 @@ func TestRefreshTokenRotation(t *testing.T) {
 	}
 }
 
+func TestIsRefreshTokenReused_NeverIssued(t *testing.T) {
+	s := newAuthTestStore(t)
+
+	// A token that was never issued must NOT count as reuse. Treating it
+	// as reuse (the old count==0 logic) let an attacker force-log-out a
+	// victim by submitting any bogus token + the victim's device_id.
+	reused, err := s.IsRefreshTokenReused("never-issued-token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reused {
+		t.Error("a never-issued token must not count as reuse")
+	}
+}
+
 func TestRefreshTokenExpired(t *testing.T) {
 	s := newAuthTestStore(t)
 	user, _ := s.CreateUser("admin", "password123")
@@ -243,18 +260,26 @@ func TestCleanupExpiredTokens(t *testing.T) {
 	_ = s.StoreRefreshToken("expired", "dev1", -1)
 	_ = s.StoreRefreshToken("valid", "dev1", 3600)
 
-	err := s.CleanupExpiredTokens()
-	if err != nil {
+	if err := s.CleanupExpiredTokens(); err != nil {
 		t.Fatal(err)
 	}
 
-	reused, _ := s.IsRefreshTokenReused("expired")
-	if !reused {
+	if tokenExists(s, "expired") {
 		t.Error("expired token should be cleaned up")
 	}
-
-	reused, _ = s.IsRefreshTokenReused("valid")
-	if reused {
+	if !tokenExists(s, "valid") {
 		t.Error("valid token should still exist")
 	}
+}
+
+// tokenExists reports whether a refresh_tokens row for the given plain
+// token still exists. Used to assert cleanup behavior directly, rather
+// than via IsRefreshTokenReused (whose "reuse" semantics no longer mean
+// "present in table").
+func tokenExists(s *AuthStore, token string) bool {
+	hash := sha256.Sum256([]byte(token))
+	tokenHash := hex.EncodeToString(hash[:])
+	var count int
+	_ = s.db.QueryRow("SELECT COUNT(*) FROM refresh_tokens WHERE token_hash = ?", tokenHash).Scan(&count)
+	return count > 0
 }

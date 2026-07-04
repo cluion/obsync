@@ -220,12 +220,12 @@ func TestAuthHandler_Refresh_NonexistentDevice(t *testing.T) {
 	}
 }
 
-// A revoked device cannot refresh. Note: RevokeDevice also clears the
-// device's refresh_tokens (store/auth.go:219), so the request hits the
-// reuse-detection path (401) before reaching the device.Revoked branch —
-// meaning Refresh's 403-for-revoked branch (auth.go:153) is effectively
-// dead code under the normal revoke flow. The security outcome (no
-// refresh) holds regardless.
+// A revoked device cannot refresh. (Refresh's device.Revoked branch was
+// previously dead code: IsRefreshTokenReused treated any token missing
+// from the table as reuse, so RevokeDevice — which clears the device's
+// refresh_tokens — sent the request down the reuse path to 401 instead.
+// After the reuse-detection fix, an unknown/cleared token is no longer
+// "reuse", so this now correctly reaches the device.Revoked branch → 403.)
 func TestAuthHandler_Refresh_RejectedForRevokedDevice(t *testing.T) {
 	h, authStore := setupAuthHandler(t)
 	uid := createUser(t, authStore, "alice")
@@ -236,7 +236,32 @@ func TestAuthHandler_Refresh_RejectedForRevokedDevice(t *testing.T) {
 	}
 
 	w := refresh(h, tok.RefreshToken, "dev1")
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for revoked device, got %d: %s", w.Code, w.Body.String())
+	}
+}
+
+// DoS regression: presenting a bogus refresh token with a victim's
+// device_id must NOT invalidate the victim's tokens. Before the
+// IsRefreshTokenReused fix, any token missing from the table counted as
+// reuse, so an attacker who only knew a device_id could force-log-out
+// the victim via InvalidateDeviceTokens. A never-issued token is now
+// just invalid (401) and leaves the victim's real refresh token working.
+func TestAuthHandler_Refresh_BogusToken_DoesNotInvalidateDevice(t *testing.T) {
+	h, authStore := setupAuthHandler(t)
+	createUser(t, authStore, "alice")
+
+	victim := decodeTokens(t, login(h, "alice", testPassword, "dev1"))
+
+	// Attacker submits a never-issued token but the victim's device_id.
+	w := refresh(h, "totally-bogus-never-issued-token", "dev1")
 	if w.Code != http.StatusUnauthorized {
-		t.Fatalf("revoked device must not refresh (token cleared on revoke → reuse path), got %d: %s", w.Code, w.Body.String())
+		t.Fatalf("bogus token must be rejected 401, got %d", w.Code)
+	}
+
+	// The victim's legitimate refresh token must still work.
+	w2 := refresh(h, victim.RefreshToken, "dev1")
+	if w2.Code != http.StatusOK {
+		t.Fatalf("victim's token must still work after the bogus attempt, got %d: %s", w2.Code, w2.Body.String())
 	}
 }
