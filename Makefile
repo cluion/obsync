@@ -1,4 +1,4 @@
-.PHONY: build build-client build-server test test-client test-server lint lint-client lint-server release clean dev-up dev-down
+.PHONY: build build-client build-server test test-client test-server lint lint-client lint-server clean dev-up dev-down
 
 # Build
 build: build-client build-server
@@ -30,33 +30,11 @@ lint-client:
 lint-server:
 	cd apps/server && go vet ./...
 
-# Release builds for multiple platforms
-RELEASE_VERSION ?= $(shell git describe --tags --always 2>/dev/null || echo "v0.1.0")
-RELEASE_DIR := dist/$(RELEASE_VERSION)
-
-release: release-darwin-amd64 release-darwin-arm64 release-linux-amd64 release-linux-arm64 release-windows-amd64
-
-release-darwin-amd64:
-	@mkdir -p $(RELEASE_DIR)
-	cd apps/client && CGO_ENABLED=1 GOOS=darwin GOARCH=amd64 cargo build --release --target x86_64-apple-darwin
-	cd apps/server && GOOS=darwin GOARCH=amd64 go build -o ../../$(RELEASE_DIR)/obsync-server-darwin-amd64 .
-
-release-darwin-arm64:
-	@mkdir -p $(RELEASE_DIR)
-	cd apps/client && CGO_ENABLED=1 GOOS=darwin GOARCH=arm64 cargo build --release --target aarch64-apple-darwin
-	cd apps/server && GOOS=darwin GOARCH=arm64 go build -o ../../$(RELEASE_DIR)/obsync-server-darwin-arm64 .
-
-release-linux-amd64:
-	@mkdir -p $(RELEASE_DIR)
-	cd apps/server && GOOS=linux GOARCH=amd64 go build -o ../../$(RELEASE_DIR)/obsync-server-linux-amd64 .
-
-release-linux-arm64:
-	@mkdir -p $(RELEASE_DIR)
-	cd apps/server && GOOS=linux GOARCH=arm64 go build -o ../../$(RELEASE_DIR)/obsync-server-linux-arm64 .
-
-release-windows-amd64:
-	@mkdir -p $(RELEASE_DIR)
-	cd apps/server && GOOS=windows GOARCH=amd64 go build -o ../../$(RELEASE_DIR)/obsync-server-windows-amd64.exe .
+# Releases are produced by .github/workflows/release.yml on v* tags (native
+# per-OS runners, version stamped from the tag). There is no local release
+# target — the previous one passed Go env vars (GOOS/GOARCH) to cargo, which
+# ignores them, and never copied the client binary into dist/, so it never
+# produced a usable release.
 
 # Development environment
 dev-up:
