@@ -60,10 +60,10 @@ release-windows-amd64:
 
 # Development environment
 dev-up:
-	docker compose -f docker-compose.dev.yml up -d
+	docker compose -f deploy/docker-compose.yml up -d
 
 dev-down:
-	docker compose -f docker-compose.dev.yml down
+	docker compose -f deploy/docker-compose.yml down
 
 # Clean
 clean:
