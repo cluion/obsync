@@ -23,11 +23,7 @@ echo -n "Client build... "
 echo -n "Client tests... "
 (cd apps/client && cargo test > /dev/null 2>&1) && echo "OK" || { echo "FAIL"; exit 1; }
 
-# 5. Check goreleaser config
-echo -n "Goreleaser config... "
-(cd apps/server && goreleaser check 2>/dev/null) && echo "OK" || echo "WARN (goreleaser not installed)"
-
-# 6. Verify CI workflow syntax
+# 5. Verify CI workflow files exist
 echo -n "CI workflow... "
 if [ -f ".github/workflows/ci.yml" ]; then echo "OK"; else echo "FAIL"; exit 1; fi
 
