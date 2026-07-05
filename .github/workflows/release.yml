@@ -148,7 +148,13 @@ jobs:
         run: gh release edit "$TAG" --repo "$REPO" --draft=false
 
   docker:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest,    arch: amd64 }
+          - { os: ubuntu-24.04-arm, arch: arm64 }
+    runs-on: ${{ matrix.os }}
     permissions:
       contents: read
       packages: write
@@ -160,6 +166,8 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+      # Each arch builds natively on its own runner (no QEMU), so Rust's
+      # `ring` and Go's cgo cross-compile exactly as on the standalone matrix.
       - uses: docker/build-push-action@v6
         with:
           context: .
@@ -167,4 +175,21 @@ jobs:
           push: true
           build-args: |
             VERSION=${{ github.ref_name }}
-          tags: ghcr.io/${{ github.repository }}:${{ github.ref_name }}
+          tags: ghcr.io/${{ github.repository }}:${{ github.ref_name }}-${{ matrix.arch }}
+
+  docker-manifest:
+    needs: [docker]
+    runs-on: ubuntu-latest
+    permissions:
+      packages: write
+    env:
+      IMAGE: ghcr.io/${{ github.repository }}:${{ github.ref_name }}
+    steps:
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Merge arch images into a multi-arch manifest
+        run: docker buildx imagetools create -t "$IMAGE" "$IMAGE-amd64" "$IMAGE-arm64"
